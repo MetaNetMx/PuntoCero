@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!app.py
+!static/
+!static/**
+!start-hosted.sh

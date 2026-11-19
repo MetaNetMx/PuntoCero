@@ -1,0 +1,1 @@
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border-width:0}.grid{display:grid}.hidden{display:none}.grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}

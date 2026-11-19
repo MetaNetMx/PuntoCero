@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="es-MX">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#122b24">
+  <meta name="description" content="Terminal de mostrador para cobrar con QR CoDi.">
+  <title>PuntoCero · Terminal CoDi</title>
+  <link rel="icon" href="/static/icon-192.png">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="stylesheet" href="/static/tailwind.css">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell site-header-inner">
+      <a class="brand" href="#cobrar">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>PuntoCero</span>
+      </a>
+      <nav class="top-nav" aria-label="Navegación principal">
+        <a href="#cobrar">Cobrar</a>
+        <a href="#ventas">Ventas de hoy</a>
+      </nav>
+      <span class="mode-chip" id="mode-chip">Conectando</span>
+    </div>
+  </header>
+
+  <main class="shell dashboard">
+    <section id="cobrar" aria-labelledby="charge-title" class="charge-panel">
+      <div class="section-heading">
+        <h1 id="charge-title">Nuevo cobro</h1>
+        <span class="method-label">QR CoDi</span>
+      </div>
+
+      <form id="charge-form">
+        <div class="amount-card">
+          <div class="amount-top">
+            <span>Monto a cobrar</span>
+            <span class="currency-label">MXN</span>
+          </div>
+          <output id="amount" aria-label="Monto a cobrar" aria-live="polite">$0.00</output>
+          <div class="quick-amounts grid grid-cols-3" aria-label="Sumar al monto">
+            <button type="button" data-add="1000">+$10</button>
+            <button type="button" data-add="5000">+$50</button>
+            <button type="button" data-add="10000">+$100</button>
+          </div>
+        </div>
+
+        <div class="keypad grid grid-cols-3" role="group" aria-label="Teclado numérico">
+          <button type="button" data-key="1">1</button>
+          <button type="button" data-key="2">2</button>
+          <button type="button" data-key="3">3</button>
+          <button type="button" data-key="4">4</button>
+          <button type="button" data-key="5">5</button>
+          <button type="button" data-key="6">6</button>
+          <button type="button" data-key="7">7</button>
+          <button type="button" data-key="8">8</button>
+          <button type="button" data-key="9">9</button>
+          <button type="button" data-key="." aria-label="Punto decimal">.</button>
+          <button type="button" data-key="0">0</button>
+          <button type="button" data-key="delete" aria-label="Borrar último dígito">⌫</button>
+        </div>
+
+        <label class="sr-only" for="concept">Concepto (opcional)</label>
+        <input id="concept" name="concept" class="concept" type="text" maxlength="40" placeholder="Concepto (opcional)" autocomplete="off">
+        <p id="charge-error" class="feedback error" role="alert" hidden></p>
+        <button class="button button-primary charge-button" id="submit-charge" type="submit" disabled>
+          <span id="submit-label">Generar QR</span><span aria-hidden="true">→</span>
+        </button>
+      </form>
+    </section>
+
+    <section id="ventas" aria-labelledby="sales-title" class="sales-panel">
+      <div class="section-heading sales-heading">
+        <h2 id="sales-title">Corte de hoy</h2>
+        <time id="business-day">Hoy</time>
+      </div>
+
+      <dl class="summary">
+        <div class="summary-item summary-sales">
+          <dt>Ventas cobradas</dt>
+          <dd id="total-sales">—</dd>
+        </div>
+        <div class="summary-item summary-saved">
+          <dt>Ahorro estimado</dt>
+          <dd id="total-saved">—</dd>
+        </div>
+        <div class="summary-item">
+          <dt>Cobros exitosos</dt>
+          <dd id="total-paid">—</dd>
+        </div>
+      </dl>
+
+      <div class="activity">
+        <div class="activity-header">
+          <h3>Movimientos</h3>
+          <button type="button" class="text-button" id="refresh-sales">Actualizar</button>
+        </div>
+        <p class="activity-message" id="history-status" role="status">Cargando movimientos…</p>
+        <ul class="transactions" id="transaction-list" aria-label="Movimientos de hoy" hidden></ul>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="payment-dialog" aria-labelledby="payment-title">
+    <div class="dialog-body">
+      <button type="button" class="dialog-close text-button" id="close-payment" aria-label="Cerrar detalle del cobro">×</button>
+      <div id="payment-visual" class="payment-visual" hidden>
+        <img id="payment-qr" alt="Código QR de este cobro" width="210" height="210">
+      </div>
+      <div class="success-mark" id="success-mark" aria-hidden="true" hidden>✓</div>
+      <h2 id="payment-title" tabindex="-1">Escanear QR</h2>
+      <p id="payment-amount" class="payment-amount"></p>
+      <p id="payment-description" class="payment-description" role="status"></p>
+      <p id="payment-reference" class="payment-reference"></p>
+      <div id="payment-pending" class="payment-pending">
+        <span class="waiting-dot" aria-hidden="true"></span>
+        <span id="waiting-label">Esperando pago</span>
+      </div>
+      <p id="payment-saving" class="payment-saving" hidden></p>
+      <a class="button button-secondary" id="payment-link" href="/" target="_blank" rel="noopener" hidden>Abrir enlace del QR ↗</a>
+      <button class="button button-primary" id="finish-payment" type="button" hidden>Nuevo cobro</button>
+    </div>
+  </dialog>
+</body>
+</html>
