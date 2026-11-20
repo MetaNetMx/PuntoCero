@@ -8,14 +8,12 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from html import escape
 from io import BytesIO
 from pathlib import Path
-from secrets import compare_digest
 from time import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -24,20 +22,22 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from qrcode.image.svg import SvgPathFillImage
-from sqlalchemy import ForeignKey, Index, URL, create_engine, or_, select, update
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import ForeignKey, Index, URL, Uuid, create_engine, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from standardwebhooks.webhooks import Webhook, WebhookVerificationError
 
+from auth import AuthSettings, AuthUser, BrowserAuth
+
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-DEFAULT_DB = ROOT / "data" / "puntocero.sqlite3"
+LOCAL_ORIGIN = "http://127.0.0.1:8768"
 MEXICO_CITY = ZoneInfo("America/Mexico_City")
 PEY_URL = "https://api.pey.mx/codi/qr"
 QR_DURATION = 600
@@ -46,52 +46,57 @@ NO_STORE = {"Cache-Control": "no-store"}
 PENDING, COMPLETED, FAILED = "PENDING", "COMPLETED", "FAILED"
 LOGGER = logging.getLogger(__name__)
 Amount = Annotated[Decimal, Field(ge=1, le=999999.99, decimal_places=2, allow_inf_nan=False)]
-basic = HTTPBasic(auto_error=False, realm="PuntoCero")
 
 
 @dataclass(frozen=True)
 class Settings:
-    database_path: Path = DEFAULT_DB
+    database_path: Path | None = None  # Explicit SQLite fixture for offline API tests.
+    database_url: str = ""
+    supabase_url: str = ""
+    supabase_publishable_key: str = ""
     mock_payment: bool = True
     mock_delay: float = 3.0
     pey_api_key: str = ""
     pey_webhook_secret: str = ""
-    pos_access_password: str = ""
-    public_base_url: str = ""
+    real_owner_id: str = ""
+    public_base_url: str = LOCAL_ORIGIN
 
     @classmethod
     def from_env(cls) -> Settings:
         mode = os.getenv("MOCK_PAYMENT", "true").strip().lower()
         if mode not in {"true", "false", "1", "0"}:
             raise ValueError("MOCK_PAYMENT debe ser true o false.")
-        db_path = Path(os.getenv("PUNTOCERO_DB_PATH") or DEFAULT_DB)
         return cls(
-            database_path=db_path if db_path.is_absolute() else ROOT / db_path,
+            database_url=os.getenv("DATABASE_URL", "").strip(),
+            supabase_url=os.getenv("SUPABASE_URL", "").strip(),
+            supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
             mock_payment=mode in {"true", "1"},
             pey_api_key=os.getenv("PEY_API_KEY", "").strip(),
             pey_webhook_secret=os.getenv("PEY_WEBHOOK_SECRET", "").strip(),
-            pos_access_password=os.getenv("POS_ACCESS_PASSWORD", ""),
-            public_base_url=os.getenv("PUBLIC_BASE_URL", "").strip(),
+            real_owner_id=os.getenv("PUNTOCERO_REAL_OWNER_ID", "").strip(),
+            public_base_url=(os.getenv("PUBLIC_BASE_URL") or LOCAL_ORIGIN).strip(),
         )
 
     def validate(self) -> None:
+        if not self.supabase_url or not self.supabase_publishable_key or (not self.database_url and self.database_path is None):
+            raise ValueError("Configura SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY y DATABASE_URL.")
+        if self.database_url and not self.database_url.startswith("postgresql+psycopg://"):
+            raise ValueError("DATABASE_URL debe usar Postgres de Supabase con el driver psycopg.")
+        origin = urlsplit(self.public_base_url)
+        local_demo = self.mock_payment and origin.hostname in {"localhost", "127.0.0.1", "::1"}
+        allowed_schemes = {"http", "https"} if local_demo else {"https"}
+        if (
+            origin.scheme not in allowed_schemes or not origin.hostname or origin.username
+            or origin.password or origin.path not in {"", "/"} or origin.query or origin.fragment
+        ):
+            raise ValueError("PUBLIC_BASE_URL debe ser el origen público, por ejemplo https://puntocero.example.")
         if not self.mock_payment:
-            if not all((self.pey_api_key, self.pey_webhook_secret, self.pos_access_password, self.public_base_url)):
-                raise ValueError("Configura PEY_API_KEY, PEY_WEBHOOK_SECRET, POS_ACCESS_PASSWORD y PUBLIC_BASE_URL para modo real.")
-        if self.pos_access_password and (not self.pos_access_password.isascii() or not self.pos_access_password.strip()):
-            raise ValueError("POS_ACCESS_PASSWORD debe contener caracteres ASCII.")
-
-        if self.public_base_url:
-            origin = urlsplit(self.public_base_url)
-            local_demo = self.mock_payment and origin.hostname in {"localhost", "127.0.0.1", "::1"}
-            allowed_schemes = {"http", "https"} if local_demo else {"https"}
-            if (
-                origin.scheme not in allowed_schemes or not origin.hostname or origin.username
-                or origin.password or origin.path not in {"", "/"} or origin.query or origin.fragment
-            ):
-                raise ValueError("PUBLIC_BASE_URL debe ser el origen público, por ejemplo https://puntocero.example.")
-            if not local_demo and not self.pos_access_password:
-                raise ValueError("Configura POS_ACCESS_PASSWORD para publicar el mostrador.")
+            if not all((self.pey_api_key, self.pey_webhook_secret, self.real_owner_id)):
+                raise ValueError("Configura PEY_API_KEY, PEY_WEBHOOK_SECRET y PUNTOCERO_REAL_OWNER_ID para cobros reales.")
+            try:
+                UUID(self.real_owner_id)
+            except ValueError:
+                raise ValueError("PUNTOCERO_REAL_OWNER_ID debe ser el UUID del usuario de Supabase.") from None
 
 
 class Base(DeclarativeBase):
@@ -101,13 +106,15 @@ class Base(DeclarativeBase):
 class Charge(Base):
     __tablename__ = "transactions"
     __table_args__ = (
-        Index("ix_transactions_mode_date", "is_mock", "created_at"),
+        Index("ix_transactions_owner_mode_date", "user_id", "is_mock", "created_at"),
         Index("ix_transactions_mock_due", "is_mock", "status", "mock_due_at"),
         Index("ix_transactions_expiration", "is_mock", "status", "expires_at"),
     )
 
     reference: Mapped[int] = mapped_column(primary_key=True)
     id: Mapped[str] = mapped_column(unique=True)
+    user_id: Mapped[UUID] = mapped_column(Uuid)
+    public_token: Mapped[str] = mapped_column(unique=True)
     amount_cents: Mapped[int]
     concept: Mapped[str]
     status: Mapped[str] = mapped_column(default=PENDING)
@@ -172,10 +179,8 @@ def saved_cents(amount_cents: int) -> int:
 
 
 def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
-    payment_path = request.url_for("payment_page", charge_id=charge.id)
-    payment_url = str(payment_path)
-    if settings.public_base_url:
-        payment_url = settings.public_base_url.rstrip("/") + payment_path.path
+    payment_path = request.url_for("payment_page", public_token=charge.public_token).path
+    payment_url = settings.public_base_url.rstrip("/") + payment_path
     return {
         "id": charge.id,
         "amount": charge.amount_cents / 100,
@@ -191,16 +196,20 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
     }
 
 
-def find_charge(session: Session, charge_id: str, is_mock: bool) -> Charge:
-    charge = session.scalar(select(Charge).where(Charge.id == charge_id, Charge.is_mock == is_mock))
+def find_charge(session: Session, charge_id: str, user_id: UUID) -> Charge:
+    charge = session.scalar(select(Charge).where(Charge.id == charge_id, Charge.user_id == user_id))
     if charge is None:
         raise HTTPException(404, "No encontramos ese cobro.")
     return charge
 
 
-def settle_due_charges(session: Session, is_mock: bool) -> None:
+def settle_due_charges(session: Session, is_mock: bool, *, user_id: UUID | None = None, charge_id: str | None = None) -> None:
     deadline = Charge.mock_due_at if is_mock else Charge.expires_at
-    conditions = (Charge.is_mock == is_mock, Charge.status == PENDING, deadline <= time())
+    conditions = [Charge.is_mock == is_mock, Charge.status == PENDING, deadline <= time()]
+    if user_id is not None:
+        conditions.append(Charge.user_id == user_id)
+    if charge_id is not None:
+        conditions.append(Charge.id == charge_id)
     due_charges = session.scalars(select(Charge).where(*conditions)).all()
     for charge in due_charges:
         values = {"status": FAILED}
@@ -216,6 +225,7 @@ def settle_due_charges(session: Session, is_mock: bool) -> None:
 
 
 def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str) -> None:
+    insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
     with Session(engine) as session, session.begin():
         charge = session.scalar(select(Charge).where(Charge.pey_qr_id == event.codiQrId, Charge.is_mock.is_(False)))
         if charge is None:
@@ -246,42 +256,42 @@ def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str) -> None:
             LOGGER.warning("Un QR de PuntoCero recibió más de un pago. Revisa la tabla pey_payments para conciliar.")
 
 
-def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    pey_transport: httpx.AsyncBaseTransport | None = None,
+    auth_transport: httpx.AsyncBaseTransport | None = None,
+) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
-    engine = create_engine(URL.create("sqlite", database=str(settings.database_path)))
+    if settings.database_url:
+        engine = create_engine(
+            settings.database_url, pool_pre_ping=True, pool_size=5, max_overflow=3, hide_parameters=True,
+            connect_args={"sslmode": "verify-full", "sslrootcert": str(ROOT / "supabase-ca.crt"), "connect_timeout": 5},
+        )
+    else:
+        engine = create_engine(URL.create("sqlite", database=str(settings.database_path)))
     verifier = None if settings.mock_payment else Webhook(settings.pey_webhook_secret)
+    browser_auth = BrowserAuth(AuthSettings(
+        supabase_url=settings.supabase_url,
+        supabase_publishable_key=settings.supabase_publishable_key,
+        public_base_url=settings.public_base_url,
+    ), transport=auth_transport)
+    real_owner = UUID(settings.real_owner_id) if not settings.mock_payment else None
 
-    def refresh_store() -> None:
-        with Session(engine) as session:
-            settle_due_charges(session, settings.mock_payment)
-
-    async def run_refresh() -> None:
-        database_unavailable = False
-        while True:
-            try:
-                await run_in_threadpool(refresh_store)
-                database_unavailable = False
-            except OperationalError:
-                if not database_unavailable:
-                    LOGGER.warning("SQLite no está disponible para actualizar cobros. Se volverá a intentar.")
-                    database_unavailable = True
-                await asyncio.sleep(1)
-            await asyncio.sleep(0.25)
+    def use_mock(user: AuthUser) -> bool:
+        return UUID(str(user.id)) != real_owner
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        settings.database_path.parent.mkdir(parents=True, exist_ok=True)
-        Base.metadata.create_all(engine)
-        refresh_store()
+        if settings.database_path is not None and not settings.database_url:
+            settings.database_path.parent.mkdir(parents=True, exist_ok=True)
+            Base.metadata.create_all(engine)
         async with httpx.AsyncClient(transport=pey_transport, timeout=httpx.Timeout(8.0, connect=3.0)) as client:
             _app.state.pey = client
-            scheduler = asyncio.create_task(run_refresh())
             try:
                 yield
             finally:
-                scheduler.cancel()
-                await asyncio.gather(scheduler, return_exceptions=True)
                 engine.dispose()
 
     _app = FastAPI(
@@ -289,66 +299,78 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
         docs_url=None, redoc_url=None, openapi_url=None,
     )
     _app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
+    _app.include_router(browser_auth.router)
 
     @_app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, error: RequestValidationError):
         details = [{"loc": item["loc"], "msg": item["msg"], "type": item["type"]} for item in error.errors()]
         return JSONResponse(status_code=422, content={"detail": details})
 
-    def require_pos(credentials: Annotated[HTTPBasicCredentials | None, Depends(basic)]) -> None:
-        if not settings.pos_access_password:
-            return
-        user = credentials.username if credentials else ""
-        password = credentials.password if credentials else ""
-        matches_user = compare_digest(user.encode(), b"puntocero")
-        matches_password = compare_digest(password.encode(), settings.pos_access_password.encode())
-        if not (matches_user and matches_password):
-            raise HTTPException(401, "Se requiere acceso al mostrador.", headers={"WWW-Authenticate": 'Basic realm="PuntoCero"'})
-
-    pos_access = [Depends(require_pos)]
+    @_app.exception_handler(OperationalError)
+    async def database_unavailable(_request: Request, _error: OperationalError):
+        LOGGER.warning("No se pudo consultar la base de datos de PuntoCero.")
+        return JSONResponse(status_code=503, content={"detail": "La base de datos no está disponible. Intenta de nuevo."})
 
     @_app.middleware("http")
     async def prevent_caching(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path == "/" or request.url.path.startswith(("/api/", "/pago/")):
+        if request.url.path in {"/", "/salud"} or request.url.path.startswith(("/api/", "/auth/", "/pago/")):
             response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
-    @_app.get("/", dependencies=pos_access)
+    @_app.get("/")
     def index():
         return FileResponse(STATIC / "index.html")
 
     @_app.get("/salud")
     def health():
+        with Session(engine) as session:
+            session.execute(select(Charge.id).limit(1))
         return {"status": "ok"}
 
     @_app.get("/service-worker.js")
     def service_worker():
         return FileResponse(STATIC / "service-worker.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
 
-    @_app.get("/api/config", dependencies=pos_access)
-    def configuration():
-        return {"mock_payment": settings.mock_payment}
+    @_app.get("/api/config")
+    def configuration(user: AuthUser = Depends(browser_auth.require_user)):
+        return {"mock_payment": use_mock(user)}
 
-    def get_state(charge_id: str, request: Request) -> dict:
+    def refresh_charge(session: Session, charge: Charge) -> Charge:
+        deadline = charge.mock_due_at if charge.is_mock else charge.expires_at
+        if charge.status == PENDING and deadline is not None and deadline <= time():
+            settle_due_charges(session, charge.is_mock, charge_id=charge.id)
+        return charge
+
+    def get_state(charge_id: str, request: Request, user_id: UUID) -> dict:
         with Session(engine) as session:
-            settle_due_charges(session, settings.mock_payment)
-            charge = find_charge(session, charge_id, settings.mock_payment)
+            charge = refresh_charge(session, find_charge(session, charge_id, user_id))
             return payment_state(charge, request, settings)
 
-    def record_charge(payload: ChargeInput) -> Charge:
+    def get_public_charge(public_token: str) -> tuple[int, str, str | None, bool]:
+        with Session(engine) as session:
+            charge = session.scalar(select(Charge).where(Charge.public_token == public_token))
+            if charge is None:
+                raise HTTPException(404, "No encontramos ese enlace de cobro.")
+            charge = refresh_charge(session, charge)
+            return charge.amount_cents, charge.status, charge.qr_data, charge.is_mock
+
+    def record_charge(payload: ChargeInput, user_id: UUID, is_mock: bool) -> Charge:
         now = time()
         charge_id = uuid4().hex
+        public_token = uuid4().hex
         charge = Charge(
             id=charge_id,
+            user_id=user_id,
+            public_token=public_token,
             amount_cents=int(payload.amount * 100),
             concept=payload.concept.strip() or "Venta PuntoCero",
             created_at=now,
-            is_mock=settings.mock_payment,
-            qr_data=f"PUNTOCERO:DEMO:{charge_id}" if settings.mock_payment else None,
-            mock_due_at=now + settings.mock_delay if settings.mock_payment else None,
-            expires_at=None if settings.mock_payment else now + QR_DURATION,
+            is_mock=is_mock,
+            qr_data=f"PUNTOCERO:DEMO:{public_token}" if is_mock else None,
+            mock_due_at=now + settings.mock_delay if is_mock else None,
+            expires_at=None if is_mock else now + QR_DURATION,
         )
         with Session(engine, expire_on_commit=False) as session, session.begin():
             session.add(charge)
@@ -359,7 +381,7 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
 
     def store_provider_result(charge: Charge, qr: PeyQR | None) -> Charge:
         with Session(engine, expire_on_commit=False) as session, session.begin():
-            stored = find_charge(session, charge.id, False)
+            stored = find_charge(session, charge.id, charge.user_id)
             if qr is None:
                 stored.status = FAILED
             else:
@@ -367,17 +389,17 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
                 stored.qr_data = qr.qrString
             return stored
 
-    @_app.post("/api/charges", status_code=201, dependencies=pos_access)
-    async def new_charge(payload: ChargeInput, request: Request):
-        if settings.pos_access_password and settings.public_base_url:
-            content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-            if content_type != "application/json":
-                raise HTTPException(415, "Envía el cobro como application/json.")
-            origin = request.headers.get("origin")
-            if origin is not None and origin != settings.public_base_url.rstrip("/"):
-                raise HTTPException(403, "El origen de la solicitud no coincide con el del mostrador.")
-        charge = await run_in_threadpool(record_charge, payload)
-        if not settings.mock_payment:
+    @_app.post("/api/charges", status_code=201)
+    async def new_charge(payload: ChargeInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(415, "Envía el cobro como application/json.")
+        origin = request.headers.get("origin")
+        if origin is not None and origin != settings.public_base_url.rstrip("/"):
+            raise HTTPException(403, "El origen de la solicitud no coincide con el del mostrador.")
+        is_mock = use_mock(user)
+        charge = await run_in_threadpool(record_charge, payload, UUID(str(user.id)), is_mock)
+        if not is_mock:
             try:
                 result = await request.app.state.pey.post(
                     PEY_URL,
@@ -393,13 +415,14 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
             charge = await run_in_threadpool(store_provider_result, charge, qr)
         return payment_state(charge, request, settings)
 
-    @_app.get("/api/charges/{charge_id}", dependencies=pos_access)
-    def status(charge_id: str, request: Request):
-        return get_state(charge_id, request)
+    @_app.get("/api/charges/{charge_id}")
+    def status(charge_id: str, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        return get_state(charge_id, request, UUID(str(user.id)))
 
-    @_app.get("/api/charges/{charge_id}/stream", dependencies=pos_access)
-    async def stream(charge_id: str, request: Request):
-        first = await run_in_threadpool(get_state, charge_id, request)
+    @_app.get("/api/charges/{charge_id}/stream")
+    async def stream(charge_id: str, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
+        user_id = UUID(str(user.id))
+        first = await run_in_threadpool(get_state, charge_id, request, user_id)
 
         async def events():
             snapshot = first
@@ -415,10 +438,16 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
                 if time() >= keepalive_at:
                     yield ": keepalive\n\n"
                     keepalive_at = time() + 15
-                await asyncio.sleep(0.25)
-                snapshot = await run_in_threadpool(get_state, charge_id, request)
+                await asyncio.sleep(0.5)
+                try:
+                    snapshot = await run_in_threadpool(get_state, charge_id, request, user_id)
+                except OperationalError:
+                    return
 
-        return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        streaming = StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+        for cookie in response.headers.getlist("set-cookie"):
+            streaming.headers.append("set-cookie", cookie)
+        return streaming
 
     @_app.post("/api/webhooks/pey")
     async def pey_webhook(request: Request):
@@ -448,15 +477,18 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
         await run_in_threadpool(save_pey_payment, engine, event, request.headers["webhook-id"])
         return {"status": "ok"}
 
-    @_app.get("/api/transactions", dependencies=pos_access)
-    def transaction_history(request: Request):
+    @_app.get("/api/transactions")
+    def transaction_history(request: Request, user: AuthUser = Depends(browser_auth.require_user)):
         start_of_day = datetime.now(MEXICO_CITY).replace(hour=0, minute=0, second=0, microsecond=0)
         start = start_of_day.timestamp()
         end = (start_of_day + timedelta(days=1)).timestamp()
+        user_id = UUID(str(user.id))
+        is_mock = use_mock(user)
         with Session(engine) as session:
-            settle_due_charges(session, settings.mock_payment)
+            settle_due_charges(session, is_mock, user_id=user_id)
             charges = session.scalars(select(Charge).where(
-                Charge.is_mock == settings.mock_payment,
+                Charge.user_id == user_id,
+                Charge.is_mock == is_mock,
                 or_(
                     (Charge.created_at >= start) & (Charge.created_at < end),
                     (Charge.completed_at >= start) & (Charge.completed_at < end),
@@ -470,25 +502,36 @@ def create_app(settings: Settings | None = None, *, pey_transport: httpx.AsyncBa
                 "transacciones_exitosas": len(completed),
             }
 
-    @_app.get("/api/charges/{charge_id}/qr")
-    def qr_image(charge_id: str, request: Request):
-        snapshot = get_state(charge_id, request)
-        if snapshot["status"] != PENDING or not snapshot["qr_data"]:
+    def render_qr(status: str, qr_data: str | None, response: Response) -> Response:
+        if status != PENDING or not qr_data:
             raise HTTPException(409, "Este cobro ya no tiene un QR disponible.")
 
-        image = qrcode.make(snapshot["qr_data"], image_factory=SvgPathFillImage)
+        image = qrcode.make(qr_data, image_factory=SvgPathFillImage)
         content = BytesIO()
         image.save(content)
-        return Response(content.getvalue(), media_type="image/svg+xml", headers=NO_STORE)
+        result = Response(content.getvalue(), media_type="image/svg+xml", headers=NO_STORE)
+        for cookie in response.headers.getlist("set-cookie"):
+            result.headers.append("set-cookie", cookie)
+        return result
 
-    @_app.get("/pago/{charge_id}", response_class=HTMLResponse)
-    def payment_page(charge_id: str, request: Request):
-        snapshot = get_state(charge_id, request)
-        notice = "Demostración. El QR de prueba no permite pagos bancarios." if settings.mock_payment else "Escanea el QR en la sección CoDi de una app bancaria compatible."
-        detail = f'<img src="/api/charges/{charge_id}/qr" alt="Código QR del cobro" width="240" height="240"><p>{notice}</p>'
-        if snapshot["status"] == COMPLETED:
-            detail = "<p>El cobro simulado está confirmado.</p>" if settings.mock_payment else "<p>El pago está confirmado.</p>"
-        elif snapshot["status"] != PENDING or not snapshot["qr_data"]:
+    @_app.get("/api/charges/{charge_id}/qr")
+    def qr_image(charge_id: str, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
+        snapshot = get_state(charge_id, request, UUID(str(user.id)))
+        return render_qr(snapshot["status"], snapshot["qr_data"], response)
+
+    @_app.get("/pago/{public_token}/qr")
+    def payment_qr(public_token: str, response: Response):
+        _, status, qr_data, _ = get_public_charge(public_token)
+        return render_qr(status, qr_data, response)
+
+    @_app.get("/pago/{public_token}", response_class=HTMLResponse)
+    def payment_page(public_token: str):
+        amount_cents, status, qr_data, is_mock = get_public_charge(public_token)
+        notice = "Demostración. El QR de prueba no permite pagos bancarios." if is_mock else "Escanea el QR en la sección CoDi de una app bancaria compatible."
+        detail = f'<img src="/pago/{public_token}/qr" alt="Código QR del cobro" width="240" height="240"><p>{notice}</p>'
+        if status == COMPLETED:
+            detail = "<p>El cobro simulado está confirmado.</p>" if is_mock else "<p>El pago está confirmado.</p>"
+        elif status != PENDING or not qr_data:
             detail = "<p>Ya no está disponible este QR. Solicita un nuevo cobro al comercio.</p>"
         return HTMLResponse(f"""<!doctype html>
 <html lang="es-MX"><head><meta charset="utf-8">
@@ -498,13 +541,10 @@ body {{ margin: 0; min-height: 100dvh; display: grid; place-items: center; backg
 main {{ box-sizing: border-box; width: min(100% - 2rem, 420px); padding: 2rem; text-align: center; border-radius: 1.5rem; background: white; }}
 img {{ max-width: 100%; height: auto; }} h1 {{ margin: .5rem 0; }} p {{ overflow-wrap: anywhere; }}
 </style></head><body><main><strong>PuntoCero</strong>
-<h1>${snapshot['amount']:,.2f} MXN</h1><p>{escape(snapshot['concept'])}</p>{detail}
+<h1>${amount_cents / 100:,.2f} MXN</h1>{detail}
 </main></body></html>""", headers={
             "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
             "Referrer-Policy": "no-referrer",
         })
 
     return _app
-
-
-app = create_app()

@@ -3,6 +3,8 @@
 !.dockerignore
 !requirements.txt
 !app.py
+!auth.py
+!supabase-ca.crt
 !static/
 !static/**
 !start-hosted.sh

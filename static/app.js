@@ -10,6 +10,14 @@ const amountControls = form.querySelectorAll("[data-key], [data-add], #concept")
 const paymentDialog = byId("payment-dialog");
 const paymentTitle = byId("payment-title");
 const paymentImage = byId("payment-qr");
+const authForm = byId("auth-form");
+const authName = byId("auth-name");
+const authEmail = byId("auth-email");
+const authPassword = byId("auth-password");
+const authSubmit = byId("auth-submit");
+const authToggle = byId("auth-toggle");
+const logoutButton = byId("log-out");
+const logoutError = byId("logout-error");
 const money = new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" });
 const wholeNumber = new Intl.NumberFormat("es-MX");
 const mexicoCity = "America/Mexico_City";
@@ -24,7 +32,6 @@ const timeFormat = new Intl.DateTimeFormat("es-MX", {
   timeZone: mexicoCity,
 });
 const maxAmountCents = 99_999_999;
-const recentChargeKey = "puntocero.active-charge";
 const statusLabels = {
   PENDING: "Pendiente",
   COMPLETED: "Pagado",
@@ -33,13 +40,17 @@ const statusLabels = {
 
 let amountInput = "";
 let submitting = false;
-let restoring = false;
 let currentCharge = null;
 let watcher = null;
 let mockPayment = null;
 let currentChargeIsMock = null;
 let spokenChargeId = null;
 let historyRequest = 0;
+let activeUser = null;
+let sessionVersion = 0;
+let signupMode = false;
+let authBusy = false;
+let sessionCheckQueued = false;
 
 function centsFromInput(input) {
   const [whole = "", fraction = ""] = input.split(".");
@@ -49,17 +60,15 @@ function centsFromInput(input) {
 function updateChargeButton() {
   if (submitting) {
     submitLabel.textContent = "Generando…";
-  } else if (restoring) {
-    submitLabel.textContent = "Recuperando cobro…";
   } else if (currentCharge) {
     submitLabel.textContent =
       currentCharge.status === "PENDING" ? "Ver cobro activo" : "Ver último cobro";
   } else {
     submitLabel.textContent = "Generar QR";
   }
-  submitButton.disabled = submitting || restoring ||
+  submitButton.disabled = !activeUser || submitting ||
     (!currentCharge && centsFromInput(amountInput) < 100);
-  const locked = submitting || restoring || Boolean(currentCharge);
+  const locked = !activeUser || submitting || Boolean(currentCharge);
   for (const control of amountControls) control.disabled = locked;
 }
 
@@ -81,7 +90,7 @@ function renderAmount() {
 }
 
 function editAmount(key) {
-  if (currentCharge || submitting || restoring) return;
+  if (!activeUser || currentCharge || submitting) return;
   let next = amountInput;
 
   if (key === "delete") {
@@ -105,7 +114,7 @@ function editAmount(key) {
 }
 
 function addAmount(cents) {
-  if (currentCharge || submitting || restoring) return;
+  if (!activeUser || currentCharge || submitting) return;
   const next = centsFromInput(amountInput) + cents;
   if (next > maxAmountCents) {
     showChargeError("El máximo por cobro es " + money.format(maxAmountCents / 100) + ".");
@@ -118,12 +127,17 @@ function addAmount(cents) {
 }
 
 async function getJSON(path, options = {}) {
+  const version = sessionVersion;
   const response = await fetch(path, {
     cache: "no-store",
     signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(10000) : undefined,
     ...options,
   });
   if (!response.ok) {
+    if (response.status === 401 && version === sessionVersion && activeUser &&
+        !path.startsWith("/api/auth/")) {
+      setSession(null, { message: "Tu sesión venció. Vuelve a iniciar sesión.", focus: true });
+    }
     const error = new Error("La solicitud no se completó");
     error.status = response.status;
     throw error;
@@ -131,44 +145,36 @@ async function getJSON(path, options = {}) {
   return response.json();
 }
 
+function postJSON(path, payload) {
+  return getJSON(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
 function chargePath(id) {
   return "/api/charges/" + encodeURIComponent(id);
 }
 
 async function readMode() {
+  if (!activeUser) return;
+  const version = sessionVersion;
   const badge = byId("mode-chip");
   try {
     const config = await getJSON("/api/config");
+    if (version !== sessionVersion) return;
     mockPayment = config.mock_payment === true;
     badge.dataset.mode = mockPayment ? "demo" : "live";
     badge.textContent = mockPayment ? "Modo demo" : "CoDi en vivo";
-  } catch {
-    badge.dataset.mode = "offline";
-    badge.textContent = "Sin conexión";
-  }
-}
-
-function saveRecentCharge(charge) {
-  try {
-    if (charge) {
-      sessionStorage.setItem(recentChargeKey, JSON.stringify({
-        id: charge.id,
-        mock: currentChargeIsMock,
-        spoken: spokenChargeId === charge.id,
-      }));
-    } else {
-      sessionStorage.removeItem(recentChargeKey);
+    if (currentCharge && currentChargeIsMock === null) {
+      currentChargeIsMock = mockPayment;
+      renderPayment(currentCharge);
     }
   } catch {
-    // La confirmación funciona aunque el navegador bloquee sessionStorage.
-  }
-}
-
-function readRecentCharge() {
-  try {
-    return JSON.parse(sessionStorage.getItem(recentChargeKey));
-  } catch {
-    return null;
+    if (version !== sessionVersion) return;
+    badge.dataset.mode = "offline";
+    badge.textContent = "Sin conexión";
   }
 }
 
@@ -270,7 +276,7 @@ function stopWatching() {
 }
 
 function updateCurrentCharge(updatedCharge) {
-  if (!currentCharge || currentCharge.id !== updatedCharge.id) return;
+  if (!activeUser || !currentCharge || currentCharge.id !== updatedCharge.id) return;
 
   const finished = currentCharge.status === "PENDING" && updatedCharge.status !== "PENDING";
   if (currentCharge.status !== "PENDING" && updatedCharge.status === "PENDING") return;
@@ -281,7 +287,6 @@ function updateCurrentCharge(updatedCharge) {
   if (finished) {
     stopWatching();
     if (updatedCharge.status === "COMPLETED") announcePayment(updatedCharge);
-    saveRecentCharge(updatedCharge);
     if (paymentDialog.open) paymentTitle.focus();
     refreshSales();
   }
@@ -376,6 +381,7 @@ function renderTransactions(transactions) {
 }
 
 async function refreshSales() {
+  if (!activeUser) return;
   const request = ++historyRequest;
   const refreshButton = byId("refresh-sales");
   refreshButton.disabled = true;
@@ -399,7 +405,7 @@ async function refreshSales() {
 
 async function createCharge(event) {
   event.preventDefault();
-  if (submitting || restoring) return;
+  if (!activeUser || submitting || authBusy) return;
   if (currentCharge) {
     openPayment();
     return;
@@ -411,71 +417,262 @@ async function createCharge(event) {
   showChargeError();
   updateChargeButton();
 
+  const version = sessionVersion;
   const payload = { amount: cents / 100, concept: byId("concept").value.trim() };
   try {
-    const charge = await getJSON("/api/charges", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const charge = await postJSON("/api/charges", payload);
+    if (version !== sessionVersion) return;
     currentCharge = charge;
     currentChargeIsMock = mockPayment;
-    saveRecentCharge(charge);
     openPayment();
     if (charge.status === "PENDING") watchCharge(charge.id);
-    if (charge.status === "COMPLETED") {
-      announcePayment(charge);
-      saveRecentCharge(charge);
-    }
+    if (charge.status === "COMPLETED") announcePayment(charge);
     refreshSales();
   } catch (error) {
+    if (version !== sessionVersion) return;
     let message = "No se pudo generar el QR. Revisa tu conexión e inténtalo de nuevo.";
     if (error.status === 422) {
       message = "Revisa que el monto sea de al menos $1.00 y el concepto tenga hasta 40 caracteres.";
-    } else if (error.status === 401) {
-      message = "Vuelve a abrir la terminal para ingresar la clave de acceso.";
     } else if (!error.status) {
       message = "Se perdió la conexión. Revisa Movimientos antes de volver a cobrar.";
     }
     showChargeError(message);
   } finally {
-    submitting = false;
-    updateChargeButton();
+    if (version === sessionVersion) {
+      submitting = false;
+      updateChargeButton();
+    }
   }
 }
 
-async function restoreCharge() {
-  const recent = readRecentCharge();
-  if (!recent?.id) return;
-  restoring = true;
-  updateChargeButton();
-  try {
-    const charge = await getJSON(chargePath(recent.id));
-    currentCharge = charge;
-    currentChargeIsMock = recent.mock;
-    if (recent.spoken) spokenChargeId = recent.id;
-    renderPayment(charge);
-    if (charge.status === "PENDING") watchCharge(charge.id);
-  } catch (error) {
-    if (error.status === 404) saveRecentCharge(null);
-  } finally {
-    restoring = false;
-    updateChargeButton();
-  }
-}
-
-function nextCharge() {
+function clearCharge() {
   stopWatching();
-  saveRecentCharge(null);
   currentCharge = null;
   currentChargeIsMock = null;
+  spokenChargeId = null;
+  submitting = false;
   amountInput = "";
   form.reset();
   showChargeError();
   renderAmount();
-  paymentDialog.close();
+  if (paymentDialog.open) paymentDialog.close();
+  paymentImage.removeAttribute("src");
+  byId("payment-link").removeAttribute("href");
+  for (const id of ["payment-amount", "payment-description", "payment-reference", "payment-saving"]) {
+    byId(id).textContent = "";
+  }
+}
+
+function nextCharge() {
+  clearCharge();
   form.querySelector(".keypad button").focus({ preventScroll: true });
 }
+
+function setAuthMessage(message = "", error = false) {
+  const element = byId("auth-message");
+  element.textContent = message;
+  element.hidden = !message;
+  element.classList.toggle("error", error);
+}
+
+function setAuthBusy(busy) {
+  authBusy = busy;
+  authSubmit.disabled = busy;
+  authToggle.disabled = busy;
+  logoutButton.disabled = busy;
+  if (!busy && sessionCheckQueued) {
+    sessionCheckQueued = false;
+    queueMicrotask(syncSession);
+  }
+}
+
+function setAuthMode(signup, focus = false) {
+  signupMode = signup;
+  byId("auth-title").textContent = signup ? "Crea tu cuenta" : "Inicia sesión";
+  byId("auth-description").textContent = signup
+    ? "Usa tu correo de Gmail y crea una contraseña de al menos 8 caracteres para PuntoCero."
+    : "Abre tu terminal con tu correo y tu contraseña de PuntoCero.";
+  byId("auth-name-field").hidden = !signup;
+  authName.disabled = !signup;
+  authName.required = signup;
+  authPassword.value = "";
+  authPassword.autocomplete = signup ? "new-password" : "current-password";
+  if (signup) authPassword.setAttribute("minlength", "8");
+  else authPassword.removeAttribute("minlength");
+  authSubmit.textContent = signup ? "Crear mi cuenta" : "Iniciar sesión";
+  authToggle.textContent = signup ? "Ya tengo cuenta" : "Crear cuenta";
+  if (focus) (signup ? authName : authEmail).focus();
+}
+
+function setSession(user, { message = "", error = false, focus = false } = {}) {
+  sessionVersion += 1;
+  historyRequest += 1;
+  activeUser = user;
+  mockPayment = null;
+  clearCharge();
+
+  const signedIn = Boolean(user);
+  const modeBadge = byId("mode-chip");
+  modeBadge.hidden = !signedIn;
+  modeBadge.textContent = "Conectando";
+  delete modeBadge.dataset.mode;
+  byId("merchant-nav").hidden = !signedIn;
+  byId("merchant-view").hidden = !signedIn;
+  byId("account-bar").hidden = !signedIn;
+  byId("auth-view").hidden = signedIn;
+  byId("account-name").textContent = user?.name || "";
+  byId("account-email").textContent = user?.email || "";
+  logoutError.textContent = "";
+  logoutError.hidden = true;
+
+  byId("business-day").textContent = "Hoy";
+  byId("total-sales").textContent = "—";
+  byId("total-saved").textContent = "—";
+  byId("total-paid").textContent = "—";
+  byId("history-status").textContent = "Cargando movimientos…";
+  byId("history-status").hidden = false;
+  byId("transaction-list").replaceChildren();
+  byId("transaction-list").hidden = true;
+
+  authForm.reset();
+  setAuthMode(false);
+  setAuthMessage(message, error);
+  if (signedIn) {
+    readMode();
+    refreshSales();
+    if (focus) byId("charge-title").focus();
+  } else {
+    window.speechSynthesis?.cancel();
+    if (focus) authEmail.focus();
+  }
+}
+
+function confirmationMessage() {
+  const url = new URL(location.href);
+  const success = url.searchParams.get("confirmed") === "1";
+  const failed = url.searchParams.get("confirmation") === "error";
+  if (success || failed) {
+    url.searchParams.delete("confirmed");
+    url.searchParams.delete("confirmation");
+    history.replaceState(history.state, "", url);
+  }
+  if (success) return { message: "Correo confirmado. Ya puedes iniciar sesión.", publish: true };
+  if (failed) {
+    return {
+      message: "El enlace pudo vencer o abrirse en otro navegador. Intenta iniciar sesión o vuelve a solicitar el registro.",
+      error: true,
+    };
+  }
+  return {};
+}
+
+async function checkSession({ publish = false, ...options } = {}) {
+  if (authBusy) return;
+  setAuthBusy(true);
+  try {
+    const { user } = await getJSON("/api/auth/session");
+    setSession(user, options);
+    if (publish && user) sessionChannel?.postMessage("changed");
+  } catch {
+    setSession(null, { message: "No se pudo consultar tu sesión. Intenta iniciar sesión.", error: true });
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+function authFailure(status, isSignup) {
+  if (status === 401 || status === 403) {
+    return "Revisa tu correo y contraseña. Si apenas te registraste, confirma primero el enlace en tu correo.";
+  }
+  if (status === 409) return "Ya hay una cuenta con ese correo. Intenta iniciar sesión.";
+  if (status === 429) return "Hay demasiados intentos. Espera un momento y vuelve a intentarlo.";
+  if (status === 400 || status === 422) {
+    return isSignup ? "Revisa el nombre, el correo de Gmail y la contraseña." : "Revisa el correo y la contraseña.";
+  }
+  return "No se pudo conectar con PuntoCero. Intenta de nuevo en un momento.";
+}
+
+function openSessionChannel() {
+  try {
+    return "BroadcastChannel" in window ? new BroadcastChannel("puntocero.auth") : null;
+  } catch {
+    return null;
+  }
+}
+
+const sessionChannel = openSessionChannel();
+
+function syncSession() {
+  if (authBusy) {
+    sessionCheckQueued = true;
+    return;
+  }
+  setSession(null, { message: "Comprobando tu sesión…" });
+  checkSession();
+}
+
+async function submitAuth(event) {
+  event.preventDefault();
+  if (authBusy) return;
+  const email = authEmail.value.trim().toLowerCase();
+  const password = authPassword.value;
+  const isSignup = signupMode;
+  const name = authName.value.trim();
+  if (isSignup && (!email.endsWith("@gmail.com") || name.length < 2 || [...password].length < 8)) {
+    setAuthMessage("Ingresa tu nombre, un correo @gmail.com y una contraseña de al menos 8 caracteres.", true);
+    return;
+  }
+  if (isSignup && new TextEncoder().encode(password).length > 72) {
+    setAuthMessage("La contraseña es demasiado larga. Prueba con menos caracteres.", true);
+    return;
+  }
+
+  setAuthBusy(true);
+  setAuthMessage(isSignup ? "Creando cuenta…" : "Iniciando sesión…");
+  try {
+    const result = await postJSON(
+      isSignup ? "/api/auth/signup" : "/api/auth/login",
+      isSignup ? { name, email, password } : { email, password },
+    );
+    if (result.user) {
+      setSession(result.user, { focus: true });
+      sessionChannel?.postMessage("changed");
+    } else if (isSignup && result.confirmation_required) {
+      setAuthMode(false);
+      setAuthMessage("Revisa tu Gmail y abre el enlace de confirmación en este navegador. Después podrás entrar a PuntoCero.");
+    } else {
+      setAuthMessage("No se pudo iniciar sesión. Intenta de nuevo.", true);
+    }
+  } catch (error) {
+    setAuthMessage(authFailure(error.status, isSignup), true);
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+async function logOut() {
+  if (authBusy || !activeUser) return;
+  setAuthBusy(true);
+  logoutError.hidden = true;
+  try {
+    await postJSON("/api/auth/logout", {});
+    setSession(null, { message: "Sesión cerrada.", focus: true });
+    sessionChannel?.postMessage("changed");
+  } catch {
+    logoutError.textContent = "No se pudo cerrar sesión. Intenta de nuevo.";
+    logoutError.hidden = false;
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+authForm.addEventListener("submit", submitAuth);
+authToggle.addEventListener("click", () => {
+  setAuthMode(!signupMode, true);
+  setAuthMessage();
+});
+logoutButton.addEventListener("click", logOut);
+sessionChannel?.addEventListener("message", syncSession);
 
 for (const button of form.querySelectorAll("[data-key]")) {
   button.addEventListener("click", () => editAmount(button.dataset.key));
@@ -485,7 +682,7 @@ for (const button of form.querySelectorAll("[data-add]")) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || paymentDialog.open) return;
+  if (!activeUser || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || paymentDialog.open) return;
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
 
   if (/^\d$/.test(event.key) || [".", ",", "Backspace"].includes(event.key)) {
@@ -507,15 +704,17 @@ byId("finish-payment").addEventListener("click", nextCharge);
 byId("refresh-sales").addEventListener("click", refreshSales);
 
 window.addEventListener("online", () => {
-  readMode();
-  refreshSales();
-  if (!currentCharge && !submitting && !restoring) restoreCharge();
+  if (activeUser) {
+    readMode();
+    refreshSales();
+  }
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) syncSession();
 });
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/service-worker.js").catch(() => {});
 }
 renderAmount();
-readMode();
-refreshSales();
-restoreCharge();
+checkSession(confirmationMessage());

@@ -20,18 +20,53 @@
         <span class="brand-mark" aria-hidden="true"></span>
         <span>PuntoCero</span>
       </a>
-      <nav class="top-nav" aria-label="Navegación principal">
+      <nav class="top-nav" id="merchant-nav" aria-label="Navegación principal" hidden>
         <a href="#cobrar">Cobrar</a>
         <a href="#ventas">Ventas de hoy</a>
       </nav>
-      <span class="mode-chip" id="mode-chip">Conectando</span>
+      <span class="mode-chip" id="mode-chip" hidden>Conectando</span>
     </div>
   </header>
 
-  <main class="shell dashboard">
+  <main class="shell auth-shell" id="auth-view">
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <h1 id="auth-title">Inicia sesión</h1>
+      <p id="auth-description">Abre tu terminal con tu correo y tu contraseña de PuntoCero.</p>
+
+      <form id="auth-form">
+        <div class="auth-field" id="auth-name-field" hidden>
+          <label for="auth-name">Tu nombre</label>
+          <input id="auth-name" name="name" autocomplete="name" minlength="2" maxlength="60" disabled>
+        </div>
+        <div class="auth-field">
+          <label for="auth-email">Correo</label>
+          <input id="auth-email" name="email" type="email" autocomplete="username" placeholder="tu.correo@gmail.com" maxlength="254" required>
+        </div>
+        <div class="auth-field">
+          <label for="auth-password">Contraseña de PuntoCero</label>
+          <input id="auth-password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <p id="auth-message" class="feedback" role="status">Comprobando tu sesión…</p>
+        <button class="button button-primary" id="auth-submit" type="submit" disabled>Iniciar sesión</button>
+      </form>
+
+      <button class="text-button auth-toggle" type="button" id="auth-toggle" disabled>Crear cuenta</button>
+    </section>
+  </main>
+
+  <div class="shell account-bar" id="account-bar" hidden>
+    <div class="account-identity">
+      <strong id="account-name"></strong>
+      <span id="account-email"></span>
+    </div>
+    <p id="logout-error" class="feedback error" role="alert" hidden></p>
+    <button type="button" class="text-button" id="log-out">Cerrar sesión</button>
+  </div>
+
+  <main class="shell dashboard" id="merchant-view" hidden>
     <section id="cobrar" aria-labelledby="charge-title" class="charge-panel">
       <div class="section-heading">
-        <h1 id="charge-title">Nuevo cobro</h1>
+        <h1 id="charge-title" tabindex="-1">Nuevo cobro</h1>
         <span class="method-label">QR CoDi</span>
       </div>
 

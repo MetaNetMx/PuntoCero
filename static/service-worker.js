@@ -1,4 +1,4 @@
-const CACHE_NAME = "puntocero-shell-v1";
+const CACHE_NAME = "puntocero-shell-v2";
 const OFFLINE_PAGE = "/static/offline.html";
 const ASSETS = [
   OFFLINE_PAGE,

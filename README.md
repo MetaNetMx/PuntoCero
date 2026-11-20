@@ -1,43 +1,60 @@
 # PuntoCero
 
-Terminal de cobro para mostrador. Introduce un monto, genera un QR y recibe la confirmación de pago en pantalla y por voz. El corte diario usa el horario de Ciudad de México.
+Mostrador CoDi con un perfil por comercio. Las transacciones y el corte diario se guardan en Supabase Postgres. El corte usa el horario de Ciudad de México.
 
-## Ejecutar la demostración
+## Entrar y probar un cobro
 
-Desde la carpeta `PuntoCero`, con Python 3.11 o superior:
+1. Abre el mostrador en el navegador. En **Crear cuenta**, escribe tu nombre, tu Gmail y una contraseña nueva para PuntoCero.
+2. Confirma el correo en el mismo navegador donde te registraste. Si el correo se solicita desde localhost, abre también el enlace en la misma computadora. En una instalación nueva, configura primero el remitente SMTP y la URL de confirmación que se describen abajo.
+3. Inicia sesión, pulsa **+$100**, **+$50** y **Generar QR**. Con MOCK_PAYMENT=true verás el cobro simulado de $150.00, con $6.09 de ahorro estimado y una venta en tu corte.
+4. Pulsa **Cerrar sesión**. El corte se vuelve a cargar desde Supabase la próxima vez que entres. Otra cuenta tiene su propio corte.
 
-```powershell
+La voz depende de la síntesis disponible en el navegador. Si el servidor queda desconectado, es necesario recuperar la conexión para consultar o confirmar cobros. Los cobros de la versión anterior guardados en SQLite no se asignan a ningún usuario nuevo.
+
+## Tablas y reglas
+
+| Tabla | Contenido | Llegada desde la app |
+| --- | --- | --- |
+| profiles | ID del usuario de Supabase Auth, nombre y fecha de alta. | Auth crea el perfil al registrar la cuenta. RLS permite leer el propio. |
+| transactions | Propietario, importe en centavos, concepto, referencia, estado, fechas, QR y ahorro. | RLS deja leer al dueño las columnas del historial. El backend crea y actualiza cobros. |
+| pey_payments | Datos mínimos de conciliación y claves únicas para deduplicar avisos de Pey. | Solo el backend tiene acceso. |
+
+La condición de propiedad es auth.uid() = user_id en transacciones y auth.uid() = id en perfiles. Anon no tiene acceso a las tablas. El backend valida la sesión y aplica el filtro de propietario también a cada consulta, imagen de QR privado y stream SSE. El enlace para el cliente usa otro identificador aleatorio y solo presenta el monto y el QR. La contraseña del usuario la maneja Supabase Auth. Las cookies de sesión son HttpOnly.
+
+## Ejecutar el SQL en Supabase
+
+La migración ya está aplicada en el proyecto PuntoCero. Usa estos pasos en una base nueva.
+
+1. Abre el proyecto en Supabase y elige **SQL Editor** en la barra lateral.
+2. Pulsa **New query** y copia el contenido completo del [archivo de migración](supabase/migrations/20261119223456_initial_puntocero_auth_storage.sql) en el editor.
+3. Pulsa **Run**. Esta migración se aplica una vez y crea las tablas, los permisos, el rol del servidor y el disparador de perfiles.
+4. En **Table Editor**, elige el esquema **public** y comprueba que aparezcan profiles, transactions y pey_payments con RLS activado. En otra consulta puedes ejecutar [check_rls.sql](supabase/check_rls.sql). Espera el resultado **OK: perfiles, aislamiento y permisos de PuntoCero**. El script revierte sus datos ficticios.
+
+## Configurar Auth y la conexión
+
+- Activa **Email** y **Confirm email** en Supabase Auth. En **Authentication → URL Configuration**, establece la URL del mostrador como **Site URL** y agrega el origen con /auth/confirm a **Redirect URLs**. Ejemplo local: http://127.0.0.1:8768/auth/confirm.
+- En **Authentication → Emails → SMTP Settings**, configura un remitente verificado y un proveedor SMTP. El correo predeterminado de Supabase solo entrega a miembros del equipo del proyecto. Consulta la [guía de SMTP de Supabase](https://supabase.com/docs/guides/auth/auth-smtp).
+- El servidor necesita SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY y DATABASE_URL. Toma el host y puerto de **Connect → Session pooler** y usa una conexión postgresql+psycopg con el rol puntocero_backend. En un proyecto nuevo el rol empieza sin permiso de login; un administrador debe aprovisionar una credencial aleatoria por separado. Guarda la conexión en un gestor de secretos o un archivo .env privado.
+- La app valida el certificado y el nombre del servidor de PostgreSQL con la [CA de Supabase](https://supabase.com/docs/guides/platform/ssl-enforcement). El certificado público va incluido en el repo.
+
+Desde la carpeta PuntoCero, con Python 3.11 o superior, instala las dependencias y ejecuta Uvicorn con la configuración privada.
+
+~~~powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn app:app --host 127.0.0.1 --port 8768
-```
+.\.venv\Scripts\python.exe -m uvicorn app:create_app --factory --host 127.0.0.1 --port 8768 --env-file .env --no-access-log
+~~~
 
-1. Abre [el mostrador](http://127.0.0.1:8768/).
-2. Pulsa `+$100` y `+$50`, y después **Generar QR**.
-3. La demo confirma el cobro en unos 3 segundos. Debes ver `$150.00` cobrados y `$6.09` de ahorro estimado. El sonido depende de la síntesis de voz disponible en el navegador y el sistema.
-4. Abre el corte para ver la venta. Detener y volver a iniciar el servidor conserva las transacciones.
+En Railway usa el Dockerfile, un dominio HTTPS, **/salud** como comprobación de arranque y las variables privadas del servidor. Los datos persisten en Supabase.
 
-La demo está activa por omisión. Se ejecuta con el servidor local y simula cobros sin conectarse a Pey. Si el navegador pierde conexión con el servidor, muestra el estado sin conexión cuando el service worker ya está instalado. El navegador no puede crear ni confirmar cobros hasta recuperar la conexión.
+## Activar cobros reales con Pey
 
-## Desplegar el mostrador en Railway
-
-1. Crea un servicio con el `Dockerfile` de esta carpeta. Mantén una sola réplica y configura `/salud` como comprobación de arranque.
-2. Conecta un volumen persistente en `/data`. En Railway el contenedor requiere ese montaje para iniciar. Ahí guarda `puntocero.sqlite3`.
-3. Genera un dominio HTTPS y establece `PUBLIC_BASE_URL` en el origen asignado. Guarda una contraseña única de caracteres ASCII en `POS_ACCESS_PASSWORD` en Variables. El usuario del mostrador es `puntocero`.
-4. Mantén `MOCK_PAYMENT=true` para comprobar el acceso y el flujo de caja antes de registrar el webhook o aceptar pagos. El despliegue parte con una base de datos nueva. Los archivos `.env` y las ventas locales quedan fuera de la imagen y del envío.
-
-## Configurar cobros reales
-
-1. En Pey, crea una API key ligada a una cuenta de cobro CoDi activa. Registra `https://tu-dominio.example/api/webhooks/pey` como destino del webhook de esa llave y guarda su secreto. Consulta la [guía de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/).
-2. Configura las variables de `.env.example` en tu entorno de despliegue o crea una copia local como `.env`. Establece `MOCK_PAYMENT=false`, `PEY_API_KEY`, `PEY_WEBHOOK_SECRET`, `POS_ACCESS_PASSWORD` y la `PUBLIC_BASE_URL` HTTPS de la app. Para la contraseña del mostrador usa caracteres ASCII. Si usas `.env` localmente, agrega `--env-file .env` al comando de Uvicorn.
-3. Sirve la app detrás de HTTPS y monta `PUNTOCERO_DB_PATH` sobre almacenamiento persistente. El navegador pide usuario `puntocero` y la contraseña del mostrador. El enlace público de cada cobro muestra el QR para el cliente.
-
-La API de PuntoCero devuelve `payment_url` como enlace propio al QR. Pey firma sus notificaciones con Standard Webhooks. La app coteja el QR y el importe al confirmar el pago. El historial de demostración se mantiene separado del real. El ahorro mostrado es una estimación comparativa de 4.06% del importe.
+Configura PUBLIC_BASE_URL con el origen HTTPS, PEY_API_KEY, PEY_WEBHOOK_SECRET y PUNTOCERO_REAL_OWNER_ID con el UUID de la cuenta de comercio autorizada. Registra /api/webhooks/pey como destino del webhook. Al poner MOCK_PAYMENT=false, solo esa cuenta crea cobros reales y las demás conservan la simulación. [Guía de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/)
 
 ## Verificar y cambiar estilos
 
-```powershell
+~~~powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
+~~~
 
-La hoja de Tailwind compilada va incluida. Si cambias clases de Tailwind en el mostrador, regenera la hoja con `npm ci` y `npm run build:css` desde esta carpeta. Node.js solo se usa para esta compilación.
+La hoja de Tailwind compilada va incluida. Para regenerarla usa npm ci y npm run build:css.
