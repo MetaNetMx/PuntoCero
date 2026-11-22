@@ -61,17 +61,6 @@ button:disabled { cursor: default; }
   border-radius: 50%;
   background: var(--brand);
 }
-.top-nav { display: flex; align-items: center; gap: 20px; }
-.top-nav a {
-  min-height: 48px;
-  display: inline-flex;
-  align-items: center;
-  color: #e3ebd9;
-  text-decoration: none;
-  font-weight: 550;
-  font-size: .94rem;
-}
-.top-nav a:hover { text-decoration: underline; text-underline-offset: 4px; }
 .mode-chip {
   margin-inline-start: auto;
   display: inline-flex;
@@ -120,7 +109,7 @@ button:disabled { cursor: default; }
   margin-block-end: 13px;
 }
 .auth-field label { font-size: .89rem; font-weight: 680; }
-.auth-field input {
+.auth-field input, .auth-field select {
   width: 100%;
   min-height: 48px;
   padding: 8px 12px;
@@ -134,6 +123,7 @@ button:disabled { cursor: default; }
 .auth-panel .button { width: 100%; margin-block-start: 13px; }
 .auth-toggle { margin-block-start: 5px; margin-inline-start: -6px; }
 .account-bar {
+  max-width: 700px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -155,11 +145,33 @@ button:disabled { cursor: default; }
 .account-bar #log-out { margin-inline-start: auto; }
 
 .dashboard {
+  max-width: 700px;
   display: grid;
-  gap: var(--gutter);
-  padding-block: var(--gutter) 38px;
+  gap: 10px;
+  padding-block: 6px 38px;
 }
-.charge-panel, .sales-panel {
+.merchant-nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.35fr;
+  gap: 5px;
+}
+.merchant-nav button {
+  min-height: 48px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: #425949;
+  font-size: .92rem;
+  font-weight: 680;
+}
+.merchant-nav button:hover { background: #e7eddf; }
+.merchant-nav button[aria-current="page"] {
+  border-color: #cad5c1;
+  background: #fffefa;
+  color: var(--brand);
+}
+.charge-panel, .sales-panel, .bank-panel {
   min-width: 0;
   scroll-margin-block-start: 12px;
   padding: clamp(14px, 3vw, 24px);
@@ -180,7 +192,7 @@ button:disabled { cursor: default; }
   letter-spacing: -.045em;
   font-weight: 760;
 }
-.method-label, .sales-heading time {
+.sales-heading time {
   color: var(--muted);
   font-size: .84rem;
   font-weight: 600;
@@ -282,12 +294,28 @@ button:disabled { cursor: default; }
 .button-primary { background: var(--lime); color: #1b3213; border-color: #bed86d; }
 .button-primary:hover:not(:disabled) { background: #c7e775; }
 .button-primary:disabled { background: #edf0e6; color: #667367; border-color: #e1e7da; }
-.charge-button {
-  margin-block-start: 10px;
-  width: 100%;
-  justify-content: space-between;
+.charge-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-block-start: 8px;
 }
-.charge-button span:last-child { font-size: 1.25rem; }
+.charge-actions .button { min-height: 54px; text-wrap: balance; }
+.qr-policy {
+  margin-block-start: 8px;
+  color: var(--muted);
+  font-size: .85rem;
+}
+.qr-policy .text-button { margin-inline-start: 4px; }
+.concept-details summary {
+  min-height: 48px;
+  padding: 13px 3px;
+  color: var(--muted);
+  font-size: .89rem;
+  font-weight: 620;
+  cursor: pointer;
+}
+.concept-details[open] { margin-block-end: 8px; }
 
 .summary { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .summary-item {
@@ -308,6 +336,11 @@ button:disabled { cursor: default; }
 }
 .summary-sales { grid-column: 1 / -1; background: #edf3dc; }
 .summary-sales dd { font-size: clamp(1.65rem, 6vw, 2.3rem); }
+.demo-total {
+  margin-block-start: 10px;
+  color: var(--muted);
+  font-size: .88rem;
+}
 
 .activity { margin-block-start: 17px; }
 .activity-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -402,19 +435,49 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
 .payment-saving { font-size: 1rem; font-weight: 700; color: #376027; margin-block-start: 13px; }
 .dialog-body .button { width: 100%; margin-block-start: 13px; }
 .button-secondary { border-color: #cbdccb; background: #f6f8ed; color: #2f5237; }
-.button-secondary:hover { background: #edf2e6; }
+.button-secondary:hover:not(:disabled) { background: #edf2e6; }
+.button-secondary:disabled { border-color: #e1e7da; background: #f1f3ec; color: #637369; }
 
-@media (min-width: 740px) {
-  .dashboard { grid-template-columns: minmax(365px, 1.15fr) minmax(290px, 1fr); align-items: start; }
+.bank-status {
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid #d9e0d3;
+  border-radius: 12px;
+  background: #f3f5ee;
 }
+.bank-status[data-state="ACTIVE"] { background: #edf3dc; }
+.bank-status span { color: var(--muted); font-size: .89rem; overflow-wrap: anywhere; }
+.bank-form { margin-block-start: 18px; }
+.bank-form small { color: var(--muted); font-size: .83rem; }
+.bank-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 48px;
+  padding-block: 8px;
+  color: var(--muted);
+  font-size: .87rem;
+  cursor: pointer;
+}
+.bank-consent input {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  accent-color: var(--brand);
+}
+.bank-panel .button { width: 100%; margin-block-start: 12px; }
+
 @media (max-width: 500px) {
-  .top-nav { display: none; }
   .site-header-inner { min-height: 54px; }
 }
 @media (max-height: 780px) and (max-width: 739px) {
-  .dashboard { padding-block-start: 10px; }
+  .dashboard { padding-block-start: 4px; }
   .charge-panel { padding-block: 12px; }
+  .charge-panel .section-heading { margin-block-end: 9px; }
   .amount-card output { margin-block: 3px 6px; }
+  .keypad { margin-block: 8px; }
+  .keypad button { min-height: 48px; }
 }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }

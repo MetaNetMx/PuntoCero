@@ -5,7 +5,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY app.py auth.py supabase-ca.crt ./
+COPY app.py auth.py private_mcp.py supabase-ca.crt ./
 COPY static ./static
 COPY start-hosted.sh .
 

@@ -5,7 +5,7 @@ const form = byId("charge-form");
 const amountOutput = byId("amount");
 const chargeError = byId("charge-error");
 const submitButton = byId("submit-charge");
-const submitLabel = byId("submit-label");
+const cashButton = byId("submit-cash");
 const amountControls = form.querySelectorAll("[data-key], [data-add], #concept");
 const paymentDialog = byId("payment-dialog");
 const paymentTitle = byId("payment-title");
@@ -18,6 +18,10 @@ const authSubmit = byId("auth-submit");
 const authToggle = byId("auth-toggle");
 const logoutButton = byId("log-out");
 const logoutError = byId("logout-error");
+const merchantNavigation = byId("merchant-nav");
+const merchantNavButtons = merchantNavigation.querySelectorAll("[data-section]");
+const bankForm = byId("bank-form");
+const bankRefresh = byId("bank-refresh");
 const money = new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" });
 const wholeNumber = new Intl.NumberFormat("es-MX");
 const mexicoCity = "America/Mexico_City";
@@ -42,8 +46,13 @@ let amountInput = "";
 let submitting = false;
 let currentCharge = null;
 let watcher = null;
-let mockPayment = null;
-let currentChargeIsMock = null;
+let cashAttempt = null;
+let codiConfig = null;
+let configUnavailable = false;
+let bankAccount = null;
+let bankLoaded = false;
+let bankBusy = false;
+let bankNeedsCheck = false;
 let spokenChargeId = null;
 let historyRequest = 0;
 let activeUser = null;
@@ -58,17 +67,22 @@ function centsFromInput(input) {
 }
 
 function updateChargeButton() {
+  const showingCash = currentCharge?.payment_method === "CASH";
+  const validAmount = centsFromInput(amountInput) >= 100;
   if (submitting) {
-    submitLabel.textContent = "Generando…";
+    submitButton.textContent = cashAttempt ? "QR CoDi" : "Generando QR…";
+    cashButton.textContent = cashAttempt ? "Registrando…" : "Efectivo";
   } else if (currentCharge) {
-    submitLabel.textContent =
-      currentCharge.status === "PENDING" ? "Ver cobro activo" : "Ver último cobro";
+    submitButton.textContent = showingCash ? "QR CoDi" : "Ver cobro";
+    cashButton.textContent = showingCash ? "Ver venta" : "Efectivo";
   } else {
-    submitLabel.textContent = "Generar QR";
+    submitButton.textContent = codiConfig?.codi_mode === "DEMO" ? "QR demo" : "QR CoDi";
+    cashButton.textContent = cashAttempt ? "Reintentar efectivo" : "Efectivo";
   }
-  submitButton.disabled = !activeUser || submitting ||
-    (!currentCharge && centsFromInput(amountInput) < 100);
-  const locked = !activeUser || submitting || Boolean(currentCharge);
+  submitButton.disabled = !activeUser || submitting || Boolean(cashAttempt) ||
+    (currentCharge ? showingCash : !validAmount || codiConfig?.codi_available !== true);
+  cashButton.disabled = !activeUser || submitting || (currentCharge ? !showingCash : !validAmount);
+  const locked = !activeUser || submitting || Boolean(currentCharge || cashAttempt);
   for (const control of amountControls) control.disabled = locked;
 }
 
@@ -90,7 +104,7 @@ function renderAmount() {
 }
 
 function editAmount(key) {
-  if (!activeUser || currentCharge || submitting) return;
+  if (!activeUser || currentCharge || submitting || cashAttempt) return;
   let next = amountInput;
 
   if (key === "delete") {
@@ -114,7 +128,7 @@ function editAmount(key) {
 }
 
 function addAmount(cents) {
-  if (!activeUser || currentCharge || submitting) return;
+  if (!activeUser || currentCharge || submitting || cashAttempt) return;
   const next = centsFromInput(amountInput) + cents;
   if (next > maxAmountCents) {
     showChargeError("El máximo por cobro es " + money.format(maxAmountCents / 100) + ".");
@@ -164,23 +178,38 @@ async function readMode() {
   try {
     const config = await getJSON("/api/config");
     if (version !== sessionVersion) return;
-    mockPayment = config.mock_payment === true;
-    badge.dataset.mode = mockPayment ? "demo" : "live";
-    badge.textContent = mockPayment ? "Modo demo" : "CoDi en vivo";
-    if (currentCharge && currentChargeIsMock === null) {
-      currentChargeIsMock = mockPayment;
-      renderPayment(currentCharge);
-    }
+    codiConfig = config;
+    configUnavailable = false;
+    const demo = config.codi_mode === "DEMO";
+    badge.dataset.mode = demo ? "demo" : config.codi_available ? "live" : "blocked";
+    badge.textContent = demo ? "QR en demo" : config.codi_available ? "CoDi activo" : "Sólo efectivo";
   } catch {
     if (version !== sessionVersion) return;
+    codiConfig = null;
+    configUnavailable = true;
     badge.dataset.mode = "offline";
     badge.textContent = "Sin conexión";
   }
+  renderQrPolicy();
+  renderBankAccount();
+  updateChargeButton();
+}
+
+function renderQrPolicy() {
+  const canActivate = codiConfig?.codi_mode === "REAL" && !codiConfig.codi_available;
+  let message = "";
+  if (canActivate) message = "Los cobros con QR requieren una cuenta bancaria activa.";
+  else if (codiConfig?.codi_mode === "DISABLED") message = "Por ahora puedes registrar ventas en efectivo.";
+  else if (configUnavailable) message = "No se pudo consultar si puedes cobrar con QR.";
+  byId("qr-hint").textContent = message;
+  byId("qr-policy").hidden = !message;
+  byId("qr-open-bank").hidden = !canActivate;
 }
 
 function finishMessage(charge) {
   if (charge.status === "FAILED") return "No se confirmó el pago.";
-  if (currentChargeIsMock) return "El cobro de demostración quedó registrado.";
+  if (charge.payment_method === "CASH") return "La venta quedó registrada en el corte de hoy.";
+  if (charge.is_mock) return "El cobro de demostración quedó registrado.";
   return "El pago quedó registrado.";
 }
 
@@ -195,6 +224,7 @@ function visiblePaymentURL(value) {
 }
 
 function renderPayment(charge) {
+  const isCash = charge.payment_method === "CASH";
   const isPending = charge.status === "PENDING";
   const isPaid = charge.status === "COMPLETED";
   const qrPath = chargePath(charge.id) + "/qr";
@@ -203,21 +233,19 @@ function renderPayment(charge) {
 
   paymentDialog.dataset.status = charge.status;
   paymentTitle.textContent = isPaid
-    ? "Cobro recibido"
+    ? isCash ? "Efectivo registrado" : charge.is_mock ? "QR de prueba registrado" : "Cobro recibido"
     : isPending
-      ? currentChargeIsMock ? "QR de demostración" : "Escanear QR"
+      ? charge.is_mock ? "QR de demostración" : "Escanear QR"
       : "Cobro no completado";
   byId("payment-amount").textContent = money.format(charge.amount) + " MXN";
   byId("payment-reference").textContent = "Referencia " + charge.reference;
   const description = byId("payment-description");
   if (!isPending) {
     description.textContent = finishMessage(charge);
-  } else if (currentChargeIsMock) {
+  } else if (charge.is_mock) {
     description.textContent = "La simulación se confirma en unos 3 segundos.";
-  } else if (currentChargeIsMock === false) {
-    description.textContent = "Escanea desde una app bancaria compatible con CoDi.";
   } else {
-    description.textContent = "Consulta el estado del cobro en esta pantalla.";
+    description.textContent = "Escanea desde una app bancaria compatible con CoDi.";
   }
 
   byId("payment-visual").hidden = !isPending;
@@ -229,8 +257,8 @@ function renderPayment(charge) {
   if (isPending) byId("waiting-label").textContent = "Esperando pago";
 
   const saving = byId("payment-saving");
-  saving.hidden = !isPaid;
-  saving.textContent = isPaid ? "Ahorro estimado: " + money.format(charge.commission_saved) : "";
+  saving.hidden = !isPaid || isCash;
+  saving.textContent = saving.hidden ? "" : "Ahorro estimado: " + money.format(charge.commission_saved);
 
   paymentLink.hidden = !isPending || !paymentURL;
   if (paymentURL) paymentLink.href = paymentURL;
@@ -254,7 +282,9 @@ function announcePayment(charge) {
   const cents = Math.round(Number(charge.amount) * 100);
   const pesos = Math.floor(cents / 100);
   const change = cents % 100;
-  const text = "¡Cobro recibido: " + pesos + (pesos === 1 ? " peso" : " pesos") +
+  const notice = charge.payment_method === "CASH"
+    ? "¡Efectivo recibido: " : charge.is_mock ? "¡Cobro de prueba recibido: " : "¡Cobro recibido: ";
+  const text = notice + pesos + (pesos === 1 ? " peso" : " pesos") +
     (change ? " con " + change + (change === 1 ? " centavo" : " centavos") : "") + "!";
   try {
     const message = new SpeechSynthesisUtterance(text);
@@ -357,7 +387,12 @@ function renderTransactions(transactions) {
     const time = document.createElement("span");
     time.className = "transaction-time";
     const happenedAt = new Date(transaction.completed_at || transaction.created_at);
-    time.textContent = Number.isNaN(happenedAt.getTime()) ? "" : timeFormat.format(happenedAt);
+    const method = transaction.payment_method === "CASH"
+      ? "Efectivo" : transaction.is_mock ? "QR demo" : "QR CoDi";
+    const details = [method];
+    if (!Number.isNaN(happenedAt.getTime())) details.push(timeFormat.format(happenedAt));
+    if (transaction.reference) details.push("Ref. " + transaction.reference);
+    time.textContent = details.join(" · ");
     summary.append(name, time);
 
     const result = document.createElement("div");
@@ -390,8 +425,14 @@ async function refreshSales() {
     if (request !== historyRequest) return;
     byId("business-day").textContent = businessDateFormat.format(new Date());
     byId("total-sales").textContent = money.format(daily.total_ventas);
+    byId("total-cash").textContent = money.format(daily.total_efectivo);
+    byId("total-codi").textContent = money.format(daily.total_codi);
     byId("total-saved").textContent = money.format(daily.total_ahorrado_comisiones);
     byId("total-paid").textContent = wholeNumber.format(daily.transacciones_exitosas);
+    const demo = byId("demo-total");
+    demo.hidden = !daily.transacciones_simuladas;
+    demo.textContent = demo.hidden ? "" : "QR simulados: " + money.format(daily.total_simulado) +
+      " · " + daily.transacciones_simuladas + (daily.transacciones_simuladas === 1 ? " prueba" : " pruebas");
     renderTransactions(daily.transactions);
   } catch {
     if (request !== historyRequest) return;
@@ -403,27 +444,41 @@ async function refreshSales() {
   }
 }
 
-async function createCharge(event) {
-  event.preventDefault();
+function cashRequestId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+async function createSale(method) {
   if (!activeUser || submitting || authBusy) return;
+  const isCash = method === "CASH";
   if (currentCharge) {
-    openPayment();
+    if ((currentCharge.payment_method === "CASH") === isCash) openPayment();
     return;
   }
+  if (!isCash && (cashAttempt || codiConfig?.codi_available !== true)) return;
 
   const cents = centsFromInput(amountInput);
   if (cents < 100) return;
+
+  const payload = { amount: cents / 100, concept: byId("concept").value.trim() };
+  if (isCash && !cashAttempt) cashAttempt = { ...payload, request_id: cashRequestId() };
   submitting = true;
   showChargeError();
   updateChargeButton();
 
   const version = sessionVersion;
-  const payload = { amount: cents / 100, concept: byId("concept").value.trim() };
   try {
-    const charge = await postJSON("/api/charges", payload);
+    const charge = isCash
+      ? await postJSON("/api/cash-sales", cashAttempt)
+      : await postJSON("/api/charges", payload);
     if (version !== sessionVersion) return;
+    cashAttempt = null;
     currentCharge = charge;
-    currentChargeIsMock = mockPayment;
     openPayment();
     if (charge.status === "PENDING") watchCharge(charge.id);
     if (charge.status === "COMPLETED") announcePayment(charge);
@@ -431,8 +486,18 @@ async function createCharge(event) {
   } catch (error) {
     if (version !== sessionVersion) return;
     let message = "No se pudo generar el QR. Revisa tu conexión e inténtalo de nuevo.";
-    if (error.status === 422) {
+    if (isCash) {
+      if ([400, 409, 422].includes(error.status)) {
+        cashAttempt = null;
+        message = "Revisa el monto y el concepto en Caja, y confirma en Corte si la venta ya se registró.";
+      } else {
+        message = "No se pudo confirmar el registro. Usa Reintentar efectivo para verificar la misma venta.";
+      }
+    } else if (error.status === 422) {
       message = "Revisa que el monto sea de al menos $1.00 y el concepto tenga hasta 40 caracteres.";
+    } else if (error.status === 409) {
+      message = "Tu cuenta todavía no está disponible para CoDi. Consulta Activar cobros.";
+      readMode();
     } else if (!error.status) {
       message = "Se perdió la conexión. Revisa Movimientos antes de volver a cobrar.";
     }
@@ -448,11 +513,12 @@ async function createCharge(event) {
 function clearCharge() {
   stopWatching();
   currentCharge = null;
-  currentChargeIsMock = null;
+  cashAttempt = null;
   spokenChargeId = null;
   submitting = false;
   amountInput = "";
   form.reset();
+  byId("concept-details").open = false;
   showChargeError();
   renderAmount();
   if (paymentDialog.open) paymentDialog.close();
@@ -466,6 +532,167 @@ function clearCharge() {
 function nextCharge() {
   clearCharge();
   form.querySelector(".keypad button").focus({ preventScroll: true });
+}
+
+function selectSection(section, focus = false) {
+  if (!activeUser) return;
+  for (const button of merchantNavButtons) {
+    const selected = button.dataset.section === section;
+    byId(button.dataset.section).hidden = !selected;
+    if (selected) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  if (section === "banco") {
+    loadBankAccount();
+  } else {
+    bankForm.reset();
+    showBankError();
+    if (section === "ventas") refreshSales();
+  }
+  if (focus) byId(section).querySelector("h1, h2").focus({ preventScroll: true });
+}
+
+function showBankError(message = "") {
+  const element = byId("bank-message");
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+function renderBankAccount() {
+  const demo = codiConfig?.codi_mode === "DEMO";
+  const canLink = demo || codiConfig?.codi_mode === "REAL";
+  const state = bankAccount?.status;
+  const canRetry = state === "ERROR" && bankAccount.can_retry === true;
+  let title = "Consultando disponibilidad…";
+  let description = "";
+  if (configUnavailable) {
+    title = "No se pudo consultar el servicio";
+    description = "Revisa tu conexión y vuelve a intentarlo.";
+  } else if (codiConfig?.codi_mode === "DISABLED") {
+    title = "CoDi no está disponible";
+    description = "Puedes seguir registrando ventas en efectivo desde Caja.";
+  } else if (canLink && !bankLoaded && !bankBusy) {
+    title = "No conocemos el estado de tu cuenta";
+    description = "Consulta el estado para continuar.";
+  } else if (canLink && bankLoaded && !bankAccount) {
+    title = demo ? "Vinculación de prueba" : "Vincula la cuenta que recibirá tus cobros";
+    description = demo
+      ? "Usa datos ficticios. Los QR de prueba no mueven dinero."
+      : "Necesitas la CLABE y el nombre con el que aparece la cuenta en tu banco.";
+  } else if (canLink && state === "ACTIVE") {
+    title = demo ? "Cuenta de prueba vinculada" : "Cuenta activa";
+    description = demo ? "Ya puedes generar QR de prueba en Caja." : "Ya puedes recibir pagos con QR CoDi.";
+  } else if (canLink && state === "ERROR") {
+    title = "Hay un problema con la vinculación";
+    description = canRetry
+      ? "Revisa los datos e intenta vincularla otra vez."
+      : "Consulta el estado antes de intentar registrar la cuenta otra vez.";
+  } else if (canLink && state === "REGISTERING") {
+    title = "Registro pendiente";
+    description = "Pey aún no confirma el alta. Consulta el estado. Si sigue pendiente, contacta a soporte antes de intentar otro registro.";
+  } else if (canLink && bankAccount) {
+    title = "Activación pendiente";
+    description = "Pey está validando la cuenta. Mientras tanto puedes registrar ventas en efectivo.";
+  }
+
+  byId("bank-status").dataset.state = canLink ? state || "" : "";
+  byId("bank-status-title").textContent = title;
+  const details = byId("bank-status-description");
+  details.textContent = description;
+  details.hidden = !description;
+  const identity = byId("bank-identity");
+  const lastFour = bankAccount?.clabe_last4;
+  identity.textContent = canLink && typeof lastFour === "string" && /^\d{4}$/.test(lastFour)
+    ? "CLABE terminación " + lastFour : "";
+  identity.hidden = !identity.textContent;
+  bankForm.hidden = !canLink || !bankLoaded || (Boolean(bankAccount) && !canRetry);
+  byId("bank-submit").disabled = bankBusy || bankNeedsCheck;
+  byId("bank-submit").textContent = bankBusy ? "Vinculando…" : "Vincular cuenta";
+  byId("bank-consent-text").textContent = demo
+    ? "Acepto registrar estos datos de prueba en PuntoCero."
+    : "Autorizo compartir el nombre del titular y la CLABE con Pey para registrar esta cuenta y recibir cobros CoDi.";
+  byId("bank-clabe-help").textContent = demo
+    ? "CLABE ficticia para la prueba: 999000000000000001." : "Ingresa los 18 dígitos de la cuenta receptora.";
+  bankRefresh.hidden = !bankNeedsCheck && !configUnavailable && (!canLink || (bankLoaded && !bankAccount));
+  bankRefresh.disabled = bankBusy;
+  bankRefresh.textContent = bankBusy ? "Consultando…" : "Consultar estado";
+  byId("bank-back").hidden = !canLink || state !== "ACTIVE";
+}
+
+async function loadBankAccount(refresh = false) {
+  if (!activeUser || bankBusy) return;
+  const version = sessionVersion;
+  bankBusy = true;
+  showBankError();
+  renderBankAccount();
+  try {
+    const accountStatus = refresh && codiConfig?.codi_mode === "REAL"
+      ? await postJSON("/api/bank-account/refresh", {})
+      : await getJSON("/api/bank-account");
+    if (version !== sessionVersion) return;
+    bankAccount = accountStatus.account;
+    bankLoaded = true;
+    bankNeedsCheck = false;
+    if (refresh) readMode();
+  } catch {
+    if (version !== sessionVersion) return;
+    if (configUnavailable) readMode();
+    showBankError("No se pudo consultar la cuenta. Intenta de nuevo.");
+  } finally {
+    if (version === sessionVersion) {
+      bankBusy = false;
+      renderBankAccount();
+    }
+  }
+}
+
+async function linkBankAccount(event) {
+  event.preventDefault();
+  if (!activeUser || bankBusy || bankNeedsCheck || bankForm.hidden) return;
+  const clabeInput = byId("bank-clabe");
+  const clabe = clabeInput.value.replace(/\s/g, "");
+  const holderInput = byId("bank-holder");
+  const holderName = holderInput.value.trim();
+  if (!/^\d{18}$/.test(clabe)) {
+    showBankError("La CLABE debe tener 18 dígitos.");
+    clabeInput.focus();
+    return;
+  }
+  if (holderName.length < 2) {
+    showBankError("Escribe el nombre del titular como aparece en el banco.");
+    holderInput.focus();
+    return;
+  }
+  const version = sessionVersion;
+  bankBusy = true;
+  showBankError();
+  renderBankAccount();
+  try {
+    const result = await postJSON("/api/bank-account", {
+      holder_name: holderName,
+      clabe,
+      entity: byId("bank-entity").value,
+      consent: byId("bank-consent").checked,
+    });
+    if (version !== sessionVersion) return;
+    bankAccount = result.account;
+    bankLoaded = true;
+    bankForm.reset();
+    readMode();
+  } catch (error) {
+    if (version !== sessionVersion) return;
+    if (error.status === 400 || error.status === 422) {
+      showBankError("Revisa la CLABE, el nombre y la autorización para vincular la cuenta.");
+    } else {
+      bankNeedsCheck = true;
+      showBankError("No se pudo confirmar el registro. Consulta el estado antes de volver a enviarlo.");
+    }
+  } finally {
+    if (version === sessionVersion) {
+      bankBusy = false;
+      renderBankAccount();
+    }
+  }
 }
 
 function setAuthMessage(message = "", error = false) {
@@ -508,7 +735,16 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   sessionVersion += 1;
   historyRequest += 1;
   activeUser = user;
-  mockPayment = null;
+  codiConfig = null;
+  configUnavailable = false;
+  bankAccount = null;
+  bankLoaded = false;
+  bankBusy = false;
+  bankNeedsCheck = false;
+  bankForm.reset();
+  showBankError();
+  renderBankAccount();
+  renderQrPolicy();
   clearCharge();
 
   const signedIn = Boolean(user);
@@ -527,8 +763,12 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
 
   byId("business-day").textContent = "Hoy";
   byId("total-sales").textContent = "—";
+  byId("total-cash").textContent = "—";
+  byId("total-codi").textContent = "—";
   byId("total-saved").textContent = "—";
   byId("total-paid").textContent = "—";
+  byId("demo-total").textContent = "";
+  byId("demo-total").hidden = true;
   byId("history-status").textContent = "Cargando movimientos…";
   byId("history-status").hidden = false;
   byId("transaction-list").replaceChildren();
@@ -538,6 +778,7 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   setAuthMode(false);
   setAuthMessage(message, error);
   if (signedIn) {
+    selectSection("cobrar");
     readMode();
     refreshSales();
     if (focus) byId("charge-title").focus();
@@ -695,10 +936,29 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-form.addEventListener("submit", createCharge);
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  createSale("CODI");
+});
+cashButton.addEventListener("click", () => createSale("CASH"));
+byId("brand-home").addEventListener("click", (event) => {
+  if (!activeUser) return;
+  event.preventDefault();
+  selectSection("cobrar", true);
+});
+for (const button of merchantNavButtons) {
+  button.addEventListener("click", () => selectSection(button.dataset.section, true));
+}
+byId("qr-open-bank").addEventListener("click", () => selectSection("banco", true));
+byId("bank-back").addEventListener("click", () => selectSection("cobrar", true));
+bankForm.addEventListener("submit", linkBankAccount);
+bankRefresh.addEventListener("click", () => loadBankAccount(true));
 byId("close-payment").addEventListener("click", () => paymentDialog.close());
 paymentDialog.addEventListener("close", () => {
-  if (currentCharge) submitButton.focus({ preventScroll: true });
+  if (currentCharge) {
+    const trigger = currentCharge.payment_method === "CASH" ? cashButton : submitButton;
+    trigger.focus({ preventScroll: true });
+  }
 });
 byId("finish-payment").addEventListener("click", nextCharge);
 byId("refresh-sales").addEventListener("click", refreshSales);
@@ -707,6 +967,7 @@ window.addEventListener("online", () => {
   if (activeUser) {
     readMode();
     refreshSales();
+    if (!byId("banco").hidden) loadBankAccount();
   }
 });
 window.addEventListener("pageshow", (event) => {

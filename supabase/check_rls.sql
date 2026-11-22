@@ -15,6 +15,10 @@ insert into public.transactions (reference, id, public_token, user_id, amount_ce
     (9999999, replace(gen_random_uuid()::text, '-', ''), replace(gen_random_uuid()::text, '-', ''),
      current_setting('puntocero.test.user_b')::uuid, 2000, 'Compra Beta', extract(epoch from now()), true);
 
+insert into public.bank_accounts (user_id, is_mock, holder_name, clabe_last4, status, consented_at, updated_at)
+values (current_setting('puntocero.test.user_a')::uuid, true, 'Titular Alfa', '1234', 'ACTIVE',
+        extract(epoch from now()), extract(epoch from now()));
+
 set local role authenticated;
 
 do $$
@@ -45,7 +49,11 @@ begin
        or has_table_privilege('public.transactions', 'DELETE')
        or has_column_privilege('public.transactions', 'public_token', 'SELECT')
        or has_column_privilege('public.transactions', 'qr_data', 'SELECT')
-       or has_any_column_privilege('public.pey_payments', 'SELECT') then
+       or has_column_privilege('public.transactions', 'pey_bank_account_id', 'SELECT')
+       or has_column_privilege('public.transactions', 'request_id', 'SELECT')
+       or has_any_column_privilege('public.pey_payments', 'SELECT')
+       or has_any_column_privilege('public.bank_accounts', 'SELECT')
+       or has_any_column_privilege('public.bank_accounts', 'INSERT') then
         raise exception 'El rol authenticated tiene permisos innecesarios';
     end if;
 end;
@@ -58,7 +66,8 @@ do $$
 begin
     if has_any_column_privilege('public.profiles', 'SELECT')
        or has_any_column_privilege('public.transactions', 'SELECT')
-       or has_any_column_privilege('public.pey_payments', 'SELECT') then
+       or has_any_column_privilege('public.pey_payments', 'SELECT')
+       or has_any_column_privilege('public.bank_accounts', 'SELECT') then
         raise exception 'El rol anon obtuvo acceso a datos del mostrador';
     end if;
 end;
@@ -75,6 +84,9 @@ begin
        or has_column_privilege('puntocero_backend', 'public.transactions', 'user_id', 'UPDATE')
        or not has_table_privilege('puntocero_backend', 'public.pey_payments', 'INSERT')
        or has_table_privilege('puntocero_backend', 'public.pey_payments', 'DELETE')
+       or not has_table_privilege('puntocero_backend', 'public.bank_accounts', 'SELECT')
+       or not has_column_privilege('puntocero_backend', 'public.bank_accounts', 'status', 'UPDATE')
+       or has_column_privilege('puntocero_backend', 'public.bank_accounts', 'user_id', 'UPDATE')
        or not has_column_privilege('supabase_auth_admin', 'public.profiles', 'display_name', 'INSERT') then
         raise exception 'Los permisos de los roles internos no coinciden con el contrato';
     end if;

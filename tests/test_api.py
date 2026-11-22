@@ -35,6 +35,11 @@ BETA = {
 SUPABASE_USERS = {"fixture-access-alfa": ALFA, "fixture-access-beta": BETA}
 PEY_QR_ID = "AB12CD34EF"
 PEY_QR_PAYLOAD = '{"TYP":1,"v":"01","IDC":"AB12CD34EF"}'
+BETA_QR_ID = "CD34EF56AB"
+ALFA_CLABE = "002000123456789009"
+BETA_CLABE = "012000111222333445"
+ALFA_BANK_ID = "01JCVZ5WJF29FX4N6RBQ9GEK1A"
+BETA_BANK_ID = "01JCVZ5WJF29FX4N6RBQ9GEK1B"
 
 
 def signed_webhook(payload, event_id):
@@ -72,25 +77,48 @@ class PuntoCeroApiTests(unittest.TestCase):
         return httpx.Response(200, json=user) if user else httpx.Response(401)
 
     def mock_app(self, **options):
-        return create_app(self.settings(**options), auth_transport=httpx.MockTransport(self.auth_stub))
+        return create_app(
+            self.settings(**options),
+            auth_transport=httpx.MockTransport(self.auth_stub),
+            pey_transport=httpx.MockTransport(self.unexpected_pey_request),
+        )
+
+    def unexpected_pey_request(self, request):
+        self.fail(f"Petición inesperada a Pey: {request.method} {request.url.path}")
 
     def real_app(self):
+        provider_accounts = {}
+        candidate_ids = {ALFA_CLABE: ALFA_BANK_ID, BETA_CLABE: BETA_BANK_ID}
+
         def pey_stub(request):
-            self.assertEqual(str(request.url), "https://api.pey.mx/codi/qr")
-            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.host, "api.pey.mx")
             self.assertEqual(request.headers["Authorization"], "Bearer pey-test-only")
+            if request.url.path == "/bank-account" and request.method == "POST":
+                data = json.loads(request.content)
+                self.assertTrue(data["alias"])
+                self.assertEqual(data["entity"], "PERSON")
+                account_id = candidate_ids[data["clabe"]]
+                provider_accounts[account_id] = {"id": account_id, "clabe": data["clabe"], "name": data["name"]}
+                return httpx.Response(201, json={"id": account_id, "codiStatus": "PENDING"})
+            if request.url.path.startswith("/bank-account/") and request.method == "GET":
+                account_id = request.url.path.rsplit("/", 1)[-1]
+                return httpx.Response(200, json={**provider_accounts[account_id], "codiStatus": "ACTIVE"})
+
+            self.assertEqual(request.url.path, "/codi/qr")
+            self.assertEqual(request.method, "POST")
             payload = json.loads(request.content)
-            self.assertEqual(payload["amount"], 150.25)
+            amount, qr_id = {ALFA_BANK_ID: (150.25, PEY_QR_ID), BETA_BANK_ID: (80.50, BETA_QR_ID)}[payload["bankAccountId"]]
+            self.assertEqual(payload["amount"], amount)
             self.assertEqual(payload["concept"], "Pedido 42")
             self.assertEqual(payload["expiration"], 600)
             self.assertRegex(payload["numRef"], r"^[0-9]{1,7}$")
-            return httpx.Response(201, json={"id": PEY_QR_ID, "qrString": PEY_QR_PAYLOAD})
+            return httpx.Response(201, json={"id": qr_id, "qrString": PEY_QR_PAYLOAD.replace(PEY_QR_ID, qr_id)})
 
         settings = self.settings(
             mock_payment=False,
+            pey_platform_enabled=True,
             pey_api_key="pey-test-only",
             pey_webhook_secret=TEST_WEBHOOK_SECRET,
-            real_owner_id=ALFA["id"],
             public_base_url=HOSTED_ORIGIN,
         )
         return create_app(
@@ -113,6 +141,13 @@ class PuntoCeroApiTests(unittest.TestCase):
         self.assertEqual(charge["amount"], amount)
         self.assertEqual(charge["status"], "PENDING")
         return charge
+
+    def register_bank_account(self, client, *, headers, holder_name, clabe):
+        result = client.post("/api/bank-account", headers=headers, json={
+            "holder_name": holder_name, "clabe": clabe, "consent": True,
+        })
+        self.assertEqual(result.status_code, 201, result.text)
+        return result.json()["account"]
 
     def assert_shareable(self, client, charge):
         share_path = urlsplit(charge["payment_url"]).path
@@ -188,9 +223,12 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertEqual(client.get(charge_path, headers=headers).json()["status"], "COMPLETED")
             pending = self.create_charge(client, amount=50, headers=headers)
             daily = client.get("/api/transactions", headers=headers).json()
-            self.assertEqual(daily["total_ventas"], 150.25)
-            self.assertEqual(daily["total_ahorrado_comisiones"], 6.10)
-            self.assertEqual(daily["transacciones_exitosas"], 1)
+            self.assertEqual(daily["total_ventas"], 0)
+            self.assertEqual(daily["total_simulado"], 150.25)
+            self.assertEqual(daily["total_ahorrado_comisiones"], 0)
+            self.assertEqual(daily["total_ahorrado_simulado"], 6.10)
+            self.assertEqual(daily["transacciones_exitosas"], 0)
+            self.assertEqual(daily["transacciones_simuladas"], 1)
             statuses = {sale["id"]: sale["status"] for sale in daily["transactions"]}
             self.assertEqual(statuses, {charge["id"]: "COMPLETED", pending["id"]: "PENDING"})
 
@@ -219,9 +257,10 @@ class PuntoCeroApiTests(unittest.TestCase):
 
             daily = client.get("/api/transactions", headers=headers).json()
             self.assertEqual([sale["id"] for sale in daily["transactions"]], [today["id"]])
-            self.assertEqual(daily["total_ventas"], 20.0)
-            self.assertEqual(daily["total_ahorrado_comisiones"], 0.81)
-            self.assertEqual(daily["transacciones_exitosas"], 1)
+            self.assertEqual(daily["total_ventas"], 0)
+            self.assertEqual(daily["total_simulado"], 20.0)
+            self.assertEqual(daily["total_ahorrado_simulado"], 0.81)
+            self.assertEqual(daily["transacciones_simuladas"], 1)
 
     def test_mock_register_isolates_private_charge_and_cutoff_per_user(self):
         alfa_headers = self.session_headers("alfa")
@@ -242,24 +281,136 @@ class PuntoCeroApiTests(unittest.TestCase):
                 self.assertIn("COMPLETED", stream.text)
                 daily = client.get("/api/transactions", headers=headers).json()
                 self.assertEqual([sale["id"] for sale in daily["transactions"]], [own_charge["id"]])
-                self.assertEqual(daily["total_ventas"], own_charge["amount"])
-                self.assertEqual(daily["transacciones_exitosas"], 1)
+                self.assertEqual(daily["total_ventas"], 0)
+                self.assertEqual(daily["total_simulado"], own_charge["amount"])
+                self.assertEqual(daily["transacciones_simuladas"], 1)
 
-    def test_pey_webhook_validates_signature_and_amount_and_is_idempotent(self):
+    def test_demo_accounts_validate_clabe_and_are_visible_only_to_their_owners(self):
+        alfa_headers = self.session_headers("alfa")
+        beta_headers = self.session_headers("beta")
+        with TestClient(self.mock_app(), base_url=LOCAL_ORIGIN) as client:
+            path = "/api/bank-account"
+            self.assertEqual(client.get(path).status_code, 401)
+            self.assertIsNone(client.get(path, headers=alfa_headers).json()["account"])
+            for clabe, consent in ((ALFA_CLABE[:-1] + "0", True), (ALFA_CLABE, False), ("1234", True)):
+                with self.subTest(clabe=clabe, consent=consent):
+                    rejected = client.post(path, headers=alfa_headers, json={
+                        "holder_name": "Tienda Alfa", "clabe": clabe, "consent": consent,
+                    })
+                    self.assertEqual(rejected.status_code, 422, rejected.text)
+                    self.assertNotIn(clabe, rejected.text)
+
+            alfa = self.register_bank_account(client, headers=alfa_headers, holder_name="Tienda Alfa", clabe=ALFA_CLABE)
+            self.assertEqual(alfa["holder_name"], "Tienda Alfa")
+            self.assertEqual(alfa["clabe_last4"], ALFA_CLABE[-4:])
+            self.assertEqual(alfa["status"], "ACTIVE")
+            self.assertIs(alfa["is_mock"], True)
+            self.assertIsNotNone(alfa["consented_at"])
+            self.assertNotIn(ALFA_CLABE, client.get(path, headers=alfa_headers).text)
+            self.assertIsNone(client.get(path, headers=beta_headers).json()["account"])
+
+            beta = self.register_bank_account(client, headers=beta_headers, holder_name="Tienda Beta", clabe=BETA_CLABE)
+            self.assertEqual(beta["clabe_last4"], BETA_CLABE[-4:])
+            self.assertEqual(beta["status"], "ACTIVE")
+            self.assertEqual(client.get(path, headers=alfa_headers).json()["account"], alfa)
+            self.assertEqual(client.get(path, headers=beta_headers).json()["account"], beta)
+
+            with closing(sqlite3.connect(self.database_path)) as database:
+                contents = "\n".join(database.iterdump())
+            self.assertNotIn(ALFA_CLABE, contents)
+            self.assertNotIn(BETA_CLABE, contents)
+
+    def test_cash_sale_replays_once_per_merchant_and_never_inflates_mock_codi(self):
+        alfa_headers = self.session_headers("alfa")
+        beta_headers = self.session_headers("beta")
+        cash = {"amount": 25.75, "concept": "Compra en efectivo", "request_id": "a99a7558-fca0-4176-b08a-bae0ad48ea3f"}
+        with TestClient(self.mock_app(mock_delay=0.01), base_url=LOCAL_ORIGIN) as client:
+            path = "/api/cash-sales"
+            self.assertEqual(client.post(path, json=cash).status_code, 401)
+            first = client.post(path, headers=alfa_headers, json=cash)
+            self.assertEqual(first.status_code, 201, first.text)
+            sale = first.json()
+            self.assertEqual(sale["payment_method"], "CASH")
+            self.assertEqual(sale["status"], "COMPLETED")
+            self.assertIs(sale["is_mock"], False)
+            self.assertEqual(sale["commission_saved"], 0)
+            self.assertIsNone(sale.get("qr_data"))
+            self.assertIsNone(sale.get("payment_url"))
+            self.assertIsNotNone(sale["completed_at"])
+
+            replay = client.post(path, headers=alfa_headers, json=cash)
+            self.assertEqual(replay.status_code, 200, replay.text)
+            self.assertEqual(replay.json()["id"], sale["id"])
+            changed = client.post(path, headers=alfa_headers, json={**cash, "amount": 25.76})
+            self.assertEqual(changed.status_code, 409, changed.text)
+            other = client.post(path, headers=beta_headers, json={**cash, "amount": 11.00})
+            self.assertEqual(other.status_code, 201, other.text)
+            self.assertNotEqual(other.json()["id"], sale["id"])
+
+            mock_charge = self.create_charge(client, amount=20, headers=alfa_headers)
+            stream = client.get(f"/api/charges/{mock_charge['id']}/stream", headers=alfa_headers)
+            self.assertIn("COMPLETED", stream.text)
+            daily = client.get("/api/transactions", headers=alfa_headers).json()
+            self.assertEqual(daily["total_ventas"], 25.75)
+            self.assertEqual(daily["total_efectivo"], 25.75)
+            self.assertEqual(daily["total_codi"], 0)
+            self.assertEqual(daily["total_simulado"], 20)
+            self.assertEqual(daily["total_ahorrado_comisiones"], 0)
+            self.assertEqual(daily["transacciones_exitosas"], 1)
+            self.assertEqual(daily["transacciones_simuladas"], 1)
+            self.assertEqual({row["id"] for row in daily["transactions"]}, {sale["id"], mock_charge["id"]})
+
+    def test_unconfirmed_pey_platform_keeps_new_real_qr_disabled(self):
+        app = self.mock_app(
+            mock_payment=False,
+            pey_api_key="pey-test-only",
+            pey_webhook_secret=TEST_WEBHOOK_SECRET,
+            real_owner_id=ALFA["id"],
+            public_base_url=HOSTED_ORIGIN,
+        )
+        headers = self.session_headers(hosted=True)
+        with TestClient(app, base_url=HOSTED_ORIGIN) as client:
+            config = client.get("/api/config", headers=headers).json()
+            self.assertEqual(config["codi_mode"], "DISABLED")
+            self.assertIs(config["codi_available"], False)
+            unavailable = client.post("/api/charges", headers=headers, json={"amount": 10})
+            self.assertEqual(unavailable.status_code, 503, unavailable.text)
+
+    def test_pey_qr_uses_the_active_account_and_webhook_requires_its_bank_qr_and_amount(self):
         mock_headers = self.session_headers()
         with TestClient(self.mock_app(mock_delay=0.01), base_url=LOCAL_ORIGIN) as demo:
             previous_demo = self.create_charge(demo, headers=mock_headers)
             self.assertIn("COMPLETED", demo.get(f"/api/charges/{previous_demo['id']}/stream", headers=mock_headers).text)
 
         owner_headers = self.session_headers("alfa", hosted=True)
-        visitor_headers = self.session_headers("beta", hosted=True)
+        beta_headers = self.session_headers("beta", hosted=True)
         with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
             self.assertEqual(client.get("/api/transactions").status_code, 401)
-            self.assertIs(client.get("/api/config", headers=owner_headers).json()["mock_payment"], False)
-            self.assertIs(client.get("/api/config", headers=visitor_headers).json()["mock_payment"], True)
-            visitor_demo = self.create_charge(client, amount=1, headers=visitor_headers)
-            self.assertTrue(visitor_demo["qr_data"].startswith("PUNTOCERO:DEMO:"))
-            self.assertEqual(client.get("/api/transactions", headers=owner_headers).json()["transactions"], [])
+            config = client.get("/api/config", headers=owner_headers).json()
+            self.assertIs(config["mock_payment"], False)
+            self.assertIs(config["codi_available"], False)
+            no_account = client.post("/api/charges", headers=owner_headers, json={"amount": 10})
+            self.assertEqual(no_account.status_code, 409, no_account.text)
+
+            alfa = self.register_bank_account(client, headers=owner_headers, holder_name="Tienda Alfa", clabe=ALFA_CLABE)
+            self.assertEqual(alfa["status"], "PENDING")
+            self.assertIs(alfa["is_mock"], False)
+            self.assertIsNone(client.get("/api/bank-account", headers=beta_headers).json()["account"])
+            beta = self.register_bank_account(client, headers=beta_headers, holder_name="Tienda Beta", clabe=BETA_CLABE)
+            self.assertEqual(beta["status"], "PENDING")
+            not_active = client.post("/api/charges", headers=owner_headers, json={"amount": 10})
+            self.assertEqual(not_active.status_code, 409, not_active.text)
+
+            for headers, clabe in ((owner_headers, ALFA_CLABE), (beta_headers, BETA_CLABE)):
+                refreshed = client.post("/api/bank-account/refresh", headers=headers, json={})
+                self.assertEqual(refreshed.status_code, 200, refreshed.text)
+                account = refreshed.json()["account"]
+                self.assertEqual(account["status"], "ACTIVE")
+                self.assertEqual(account["clabe_last4"], clabe[-4:])
+                self.assertNotIn(clabe, refreshed.text)
+                config = client.get("/api/config", headers=headers).json()
+                self.assertEqual(config["codi_mode"], "REAL")
+                self.assertIs(config["codi_available"], True)
 
             amount = 150.25
             blocked = client.post(
@@ -268,17 +419,25 @@ class PuntoCeroApiTests(unittest.TestCase):
                 headers={**owner_headers, "Origin": "https://otro-sitio.example"},
             )
             self.assertEqual(blocked.status_code, 403, blocked.text)
+            injected_account = client.post(
+                "/api/charges", headers=owner_headers, json={"amount": amount, "bankAccountId": BETA_BANK_ID}
+            )
+            self.assertEqual(injected_account.status_code, 422, injected_account.text)
             charge = self.create_charge(client, amount=amount, headers=owner_headers)
+            beta_charge = self.create_charge(client, amount=80.50, headers=beta_headers)
             charge_path = f"/api/charges/{charge['id']}"
+            beta_charge_path = f"/api/charges/{beta_charge['id']}"
             self.assertEqual(charge["qr_data"], PEY_QR_PAYLOAD)
+            self.assertIn(BETA_QR_ID, beta_charge["qr_data"])
             self.assertTrue(charge["payment_url"].startswith(f"{HOSTED_ORIGIN}/pago/"))
             self.assertEqual(client.get(f"{charge_path}/qr", headers=owner_headers).status_code, 200)
-            self.assertEqual(client.get(f"{charge_path}/qr", headers=visitor_headers).status_code, 404)
+            self.assertEqual(client.get(f"{charge_path}/qr", headers=beta_headers).status_code, 404)
             self.assert_shareable(client, charge)
 
             pey_event = {
                 "amount": amount,
                 "apiKeyId": "01M3QMMR6X9CBVDY1SF3G8QWNW",
+                "bankAccountId": ALFA_BANK_ID,
                 "codiQrId": PEY_QR_ID,
                 "concept": "Pedido 42",
                 "datePaid": int(time.time()),
@@ -292,10 +451,21 @@ class PuntoCeroApiTests(unittest.TestCase):
             response = client.post(webhook_path, content=body, headers=bad_headers)
             self.assertEqual(response.status_code, 401, response.text)
 
-            wrong_body, wrong_headers = signed_webhook({**pey_event, "amount": 140}, "evt_wrong_amount")
-            mismatch = client.post(webhook_path, content=wrong_body, headers=wrong_headers)
-            self.assertEqual(mismatch.status_code, 409, mismatch.text)
+            for field, value, status in (
+                ("amount", 140, 409),
+                ("bankAccountId", BETA_BANK_ID, 409),
+                ("bankAccountId", None, 409),
+                ("codiQrId", "QR_NOT_REGISTERED", 503),
+            ):
+                with self.subTest(field=field, value=value):
+                    altered = {**pey_event, field: value}
+                    if value is None:
+                        altered.pop(field)
+                    wrong_body, wrong_headers = signed_webhook(altered, f"evt_mismatch_{field}_{status}")
+                    mismatch = client.post(webhook_path, content=wrong_body, headers=wrong_headers)
+                    self.assertEqual(mismatch.status_code, status, mismatch.text)
             self.assertEqual(client.get(charge_path, headers=owner_headers).json()["status"], "PENDING")
+            self.assertEqual(client.get(beta_charge_path, headers=beta_headers).json()["status"], "PENDING")
 
             paid = client.post(webhook_path, content=body, headers=headers)
             self.assertEqual(paid.status_code, 200, paid.text)
@@ -305,8 +475,16 @@ class PuntoCeroApiTests(unittest.TestCase):
 
             duplicate = client.post(webhook_path, content=body, headers=headers)
             self.assertEqual(duplicate.status_code, 200, duplicate.text)
+            retry_body, retry_headers = signed_webhook(pey_event, "evt_paid_second_delivery")
+            retry = client.post(webhook_path, content=retry_body, headers=retry_headers)
+            self.assertEqual(retry.status_code, 200, retry.text)
             self.assertEqual(client.get(charge_path, headers=owner_headers).json(), completed)
+            self.assertEqual(client.get(beta_charge_path, headers=beta_headers).json()["status"], "PENDING")
             daily = client.get("/api/transactions", headers=owner_headers).json()
             self.assertEqual(daily["total_ventas"], amount)
+            self.assertEqual(daily["total_codi"], amount)
+            self.assertEqual(daily["total_simulado"], previous_demo["amount"])
             self.assertEqual(daily["transacciones_exitosas"], 1)
-            self.assertEqual([sale["id"] for sale in daily["transactions"]], [charge["id"]])
+            self.assertEqual({sale["id"] for sale in daily["transactions"]}, {charge["id"], previous_demo["id"]})
+            with closing(sqlite3.connect(self.database_path)) as database:
+                self.assertEqual(database.execute("SELECT count(*) FROM pey_payments").fetchone()[0], 1)

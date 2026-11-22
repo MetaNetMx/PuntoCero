@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -23,9 +23,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from qrcode.image.svg import SvgPathFillImage
-from sqlalchemy import ForeignKey, Index, URL, Uuid, create_engine, or_, select, update
+from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
@@ -33,19 +33,33 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from standardwebhooks.webhooks import Webhook, WebhookVerificationError
 
 from auth import AuthSettings, AuthUser, BrowserAuth
+from private_mcp import MCPAccess, PrivateMCP
 
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
 LOCAL_ORIGIN = "http://127.0.0.1:8768"
 MEXICO_CITY = ZoneInfo("America/Mexico_City")
-PEY_URL = "https://api.pey.mx/codi/qr"
+PEY_ROOT = "https://api.pey.mx"
+PEY_URL = f"{PEY_ROOT}/codi/qr"
+PEY_BANK_URL = f"{PEY_ROOT}/bank-account"
 QR_DURATION = 600
 COMMISSION_RATE = Decimal("0.0406")
 NO_STORE = {"Cache-Control": "no-store"}
 PENDING, COMPLETED, FAILED = "PENDING", "COMPLETED", "FAILED"
+CODI, CASH = "CODI", "CASH"
+REGISTERING, ACTIVE, BANK_ERROR = "REGISTERING", "ACTIVE", "ERROR"
 LOGGER = logging.getLogger(__name__)
 Amount = Annotated[Decimal, Field(ge=1, le=999999.99, decimal_places=2, allow_inf_nan=False)]
+PeyBankId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
+Clabe = Annotated[str, Field(pattern=r"^[0-9]{18}$")]
+
+
+def environment_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name, str(default)).strip().lower()
+    if value not in {"true", "false", "1", "0"}:
+        raise ValueError(f"{name} debe ser true o false.")
+    return value in {"true", "1"}
 
 
 @dataclass(frozen=True)
@@ -58,21 +72,20 @@ class Settings:
     mock_delay: float = 3.0
     pey_api_key: str = ""
     pey_webhook_secret: str = ""
+    pey_platform_enabled: bool = False
     real_owner_id: str = ""
     public_base_url: str = LOCAL_ORIGIN
 
     @classmethod
     def from_env(cls) -> Settings:
-        mode = os.getenv("MOCK_PAYMENT", "true").strip().lower()
-        if mode not in {"true", "false", "1", "0"}:
-            raise ValueError("MOCK_PAYMENT debe ser true o false.")
         return cls(
             database_url=os.getenv("DATABASE_URL", "").strip(),
             supabase_url=os.getenv("SUPABASE_URL", "").strip(),
             supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
-            mock_payment=mode in {"true", "1"},
+            mock_payment=environment_flag("MOCK_PAYMENT", True),
             pey_api_key=os.getenv("PEY_API_KEY", "").strip(),
             pey_webhook_secret=os.getenv("PEY_WEBHOOK_SECRET", "").strip(),
+            pey_platform_enabled=environment_flag("PEY_PLATFORM_ENABLED", False),
             real_owner_id=os.getenv("PUNTOCERO_REAL_OWNER_ID", "").strip(),
             public_base_url=(os.getenv("PUBLIC_BASE_URL") or LOCAL_ORIGIN).strip(),
         )
@@ -90,9 +103,9 @@ class Settings:
             or origin.password or origin.path not in {"", "/"} or origin.query or origin.fragment
         ):
             raise ValueError("PUBLIC_BASE_URL debe ser el origen público, por ejemplo https://puntocero.example.")
-        if not self.mock_payment:
-            if not all((self.pey_api_key, self.pey_webhook_secret, self.real_owner_id)):
-                raise ValueError("Configura PEY_API_KEY, PEY_WEBHOOK_SECRET y PUNTOCERO_REAL_OWNER_ID para cobros reales.")
+        if not self.mock_payment and self.pey_platform_enabled and not (self.pey_api_key and self.pey_webhook_secret):
+            raise ValueError("Configura PEY_API_KEY y PEY_WEBHOOK_SECRET para habilitar la integración de plataforma.")
+        if self.real_owner_id:
             try:
                 UUID(self.real_owner_id)
             except ValueError:
@@ -106,6 +119,7 @@ class Base(DeclarativeBase):
 class Charge(Base):
     __tablename__ = "transactions"
     __table_args__ = (
+        UniqueConstraint("user_id", "request_id", name="uq_transactions_owner_request"),
         Index("ix_transactions_owner_mode_date", "user_id", "is_mock", "created_at"),
         Index("ix_transactions_mock_due", "is_mock", "status", "mock_due_at"),
         Index("ix_transactions_expiration", "is_mock", "status", "expires_at"),
@@ -126,6 +140,22 @@ class Charge(Base):
     mock_due_at: Mapped[float | None]
     qr_data: Mapped[str | None]
     pey_qr_id: Mapped[str | None] = mapped_column(unique=True)
+    payment_method: Mapped[str] = mapped_column(default=CODI, server_default=CODI)
+    request_id: Mapped[UUID | None] = mapped_column(Uuid)
+    pey_bank_account_id: Mapped[str | None]
+
+
+class BankAccount(Base):
+    __tablename__ = "bank_accounts"
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    is_mock: Mapped[bool] = mapped_column(primary_key=True)
+    holder_name: Mapped[str]
+    clabe_last4: Mapped[str]
+    status: Mapped[str]
+    consented_at: Mapped[float]
+    updated_at: Mapped[float]
+    pey_bank_account_id: Mapped[str | None] = mapped_column(unique=True)
 
 
 class PeyPayment(Base):
@@ -139,6 +169,8 @@ class PeyPayment(Base):
 
 
 class ChargeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     amount: Amount
     concept: str = Field(default="", max_length=40)
 
@@ -148,6 +180,58 @@ class ChargeInput(BaseModel):
         if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             raise ValueError("El monto debe ser numérico.")
         return value
+
+
+class CashSaleInput(ChargeInput):
+    request_id: UUID
+
+
+class BankAccountInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    holder_name: str = Field(min_length=2, max_length=120)
+    clabe: Clabe
+    consent: StrictBool
+    entity: Literal["PERSON", "BUSINESS"] = "PERSON"
+
+    @field_validator("clabe")
+    @classmethod
+    def validate_check_digit(cls, value: str) -> str:
+        weights = (3, 7, 1)
+        total = sum(int(digit) * weights[index % len(weights)] for index, digit in enumerate(value[:-1]))
+        if value.startswith("000") or (total + int(value[-1])) % 10:
+            raise ValueError("La CLABE no tiene un dígito de control válido.")
+        return value
+
+    @field_validator("consent")
+    @classmethod
+    def require_consent(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("Debes confirmar que la cuenta es tuya y autorizar su registro con Pey.")
+        return value
+
+
+class PeyBankResult(BaseModel):
+    id: PeyBankId
+    codiStatus: Literal["PENDING", "PROCESSING", "ACTIVE", "ERROR"]
+    clabe: Clabe | None = None
+
+    @field_validator("codiStatus", mode="before")
+    @classmethod
+    def normalize_state(cls, value):
+        return value.upper() if isinstance(value, str) else value
+
+
+class PeyBankEvent(BaseModel):
+    type: Literal["bank.account.updated"]
+    bankAccountId: PeyBankId
+    codiStatus: Literal["ACTIVE"]
+    clabe: Clabe | None = None
+
+    @field_validator("codiStatus", mode="before")
+    @classmethod
+    def normalize_state(cls, value):
+        return value.upper() if isinstance(value, str) else value
 
 
 class PeyQR(BaseModel):
@@ -168,6 +252,7 @@ class PeyPaymentEvent(BaseModel):
     transactionId: str = Field(min_length=1, max_length=128)
     amount: Amount
     datePaid: int = Field(ge=0, le=253402300799, strict=True)
+    bankAccountId: PeyBankId | None = None
 
 
 def to_iso(timestamp: float | None) -> str | None:
@@ -179,8 +264,10 @@ def saved_cents(amount_cents: int) -> int:
 
 
 def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
-    payment_path = request.url_for("payment_page", public_token=charge.public_token).path
-    payment_url = settings.public_base_url.rstrip("/") + payment_path
+    payment_url = None
+    if charge.payment_method == CODI:
+        payment_path = request.url_for("payment_page", public_token=charge.public_token).path
+        payment_url = settings.public_base_url.rstrip("/") + payment_path
     return {
         "id": charge.id,
         "amount": charge.amount_cents / 100,
@@ -188,12 +275,127 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
         "reference": str(charge.reference),
         "status": charge.status,
         "commission_saved": charge.commission_saved_cents / 100,
+        "payment_method": charge.payment_method,
+        "is_mock": charge.is_mock,
         "qr_data": charge.qr_data,
         "payment_url": payment_url,
         "created_at": to_iso(charge.created_at),
         "completed_at": to_iso(charge.completed_at),
         "expires_at": to_iso(charge.expires_at),
     }
+
+
+def read_bank_account(session: Session, user_id: UUID, is_mock: bool) -> BankAccount | None:
+    return session.get(BankAccount, (user_id, is_mock))
+
+
+def bank_account_state(account: BankAccount | None) -> dict | None:
+    if account is None:
+        return None
+    return {
+        "holder_name": account.holder_name,
+        "clabe_last4": account.clabe_last4,
+        "status": account.status,
+        "is_mock": account.is_mock,
+        "can_retry": account.status == BANK_ERROR and account.pey_bank_account_id is None,
+        "consented_at": to_iso(account.consented_at),
+        "updated_at": to_iso(account.updated_at),
+    }
+
+
+def today_bounds() -> tuple[float, float]:
+    start_of_day = datetime.now(MEXICO_CITY).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start_of_day.timestamp(), (start_of_day + timedelta(days=1)).timestamp()
+
+
+def daily_charges(session: Session, user_id: UUID, bounds: tuple[float, float] | None = None) -> list[Charge]:
+    start, end = bounds or today_bounds()
+    return list(session.scalars(select(Charge).where(
+        Charge.user_id == user_id,
+        or_(
+            (Charge.created_at >= start) & (Charge.created_at < end),
+            (Charge.completed_at >= start) & (Charge.completed_at < end),
+        ),
+    ).order_by(Charge.created_at.desc(), Charge.reference.desc())).all())
+
+
+def daily_totals(charges: list[Charge], bounds: tuple[float, float] | None = None) -> dict:
+    start, end = bounds or today_bounds()
+    completed = [
+        charge for charge in charges
+        if charge.status == COMPLETED and charge.completed_at is not None and start <= charge.completed_at < end
+    ]
+    real = [charge for charge in completed if not charge.is_mock]
+    simulated = [charge for charge in completed if charge.is_mock]
+    return {
+        "total_ventas": sum(charge.amount_cents for charge in real) / 100,
+        "total_efectivo": sum(charge.amount_cents for charge in real if charge.payment_method == CASH) / 100,
+        "total_codi": sum(charge.amount_cents for charge in real if charge.payment_method == CODI) / 100,
+        "total_ahorrado_comisiones": sum(charge.commission_saved_cents for charge in real) / 100,
+        "transacciones_exitosas": len(real),
+        "total_simulado": sum(charge.amount_cents for charge in simulated) / 100,
+        "total_ahorrado_simulado": sum(charge.commission_saved_cents for charge in simulated) / 100,
+        "transacciones_simuladas": len(simulated),
+    }
+
+
+def insert_for(engine):
+    return postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
+
+
+def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, is_mock: bool) -> BankAccount:
+    now = time()
+    values = {
+        "holder_name": payload.holder_name,
+        "clabe_last4": payload.clabe[-4:],
+        "status": ACTIVE if is_mock else REGISTERING,
+        "consented_at": now,
+        "updated_at": now,
+    }
+    statement = insert_for(engine)(BankAccount).values(user_id=user_id, is_mock=is_mock, **values)
+    with Session(engine, expire_on_commit=False) as session, session.begin():
+        account = session.scalar(statement.on_conflict_do_update(
+            index_elements=[BankAccount.user_id, BankAccount.is_mock],
+            set_=values,
+            where=(BankAccount.status == BANK_ERROR) & BankAccount.pey_bank_account_id.is_(None),
+        ).returning(BankAccount))
+        if account is None:
+            raise HTTPException(409, "Ya hay una cuenta registrada o en proceso para este comercio.")
+        return account
+
+
+def update_bank_registration(engine, account: BankAccount, status: str, bank_id: str | None) -> BankAccount:
+    # Keep changes supplied by a concurrent signed webhook ahead of an older read from Pey.
+    with Session(engine, expire_on_commit=False) as session, session.begin():
+        statement = update(BankAccount).where(
+            BankAccount.user_id == account.user_id,
+            BankAccount.is_mock == account.is_mock,
+            BankAccount.updated_at == account.updated_at,
+        ).values(status=status, pey_bank_account_id=bank_id, updated_at=time()).returning(BankAccount)
+        saved = session.scalar(statement)
+        if saved is None:
+            saved = read_bank_account(session, account.user_id, account.is_mock)
+        if saved is None:
+            raise HTTPException(409, "La cuenta cambió. Consulta su estado de nuevo.")
+        return saved
+
+
+def activate_bank_account(engine, event: PeyBankEvent) -> None:
+    with Session(engine) as session, session.begin():
+        account = session.scalar(select(BankAccount).where(
+            BankAccount.pey_bank_account_id == event.bankAccountId,
+            BankAccount.is_mock.is_(False),
+        ))
+        if account is None:
+            # Pey can send its notification before the registration response is stored.
+            raise HTTPException(503, "La cuenta bancaria notificada no se ha vinculado todavía.")
+        if event.clabe is not None and event.clabe[-4:] != account.clabe_last4:
+            raise HTTPException(409, "La cuenta notificada no coincide con la registrada.")
+        session.execute(update(BankAccount).where(
+            BankAccount.pey_bank_account_id == event.bankAccountId,
+            BankAccount.is_mock.is_(False),
+            BankAccount.status != ACTIVE,
+        ).values(status=ACTIVE, updated_at=time()))
 
 
 def find_charge(session: Session, charge_id: str, user_id: UUID) -> Charge:
@@ -224,16 +426,23 @@ def settle_due_charges(session: Session, is_mock: bool, *, user_id: UUID | None 
         session.commit()
 
 
-def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str) -> None:
-    insert = postgres_insert if engine.dialect.name == "postgresql" else sqlite_insert
+def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str, legacy_owner: UUID | None) -> None:
+    insert = insert_for(engine)
     with Session(engine) as session, session.begin():
-        charge = session.scalar(select(Charge).where(Charge.pey_qr_id == event.codiQrId, Charge.is_mock.is_(False)))
+        charge = session.scalar(select(Charge).where(
+            Charge.pey_qr_id == event.codiQrId, Charge.payment_method == CODI, Charge.is_mock.is_(False),
+        ))
         if charge is None:
             # Pey may deliver the event before the QR returned by its API is recorded.
             raise HTTPException(503, "No se encontró todavía el QR CoDi notificado.")
         amount_cents = int(event.amount * 100)
         if charge.amount_cents != amount_cents:
             raise HTTPException(409, "El monto recibido no coincide con el cobro.")
+        if charge.pey_bank_account_id is not None:
+            if charge.pey_bank_account_id != event.bankAccountId:
+                raise HTTPException(409, "La cuenta receptora no coincide con el cobro.")
+        elif legacy_owner != charge.user_id or event.bankAccountId is not None:
+            raise HTTPException(409, "El cobro anterior no tiene una cuenta receptora verificable.")
 
         stored = session.execute(insert(PeyPayment).values(
             transaction_id=event.transactionId,
@@ -270,24 +479,69 @@ def create_app(
             connect_args={"sslmode": "verify-full", "sslrootcert": str(ROOT / "supabase-ca.crt"), "connect_timeout": 5},
         )
     else:
-        engine = create_engine(URL.create("sqlite", database=str(settings.database_path)))
-    verifier = None if settings.mock_payment else Webhook(settings.pey_webhook_secret)
+        engine = create_engine(URL.create("sqlite", database=str(settings.database_path)), hide_parameters=True)
+    verifier = Webhook(settings.pey_webhook_secret) if not settings.mock_payment and settings.pey_webhook_secret else None
     browser_auth = BrowserAuth(AuthSettings(
         supabase_url=settings.supabase_url,
         supabase_publishable_key=settings.supabase_publishable_key,
         public_base_url=settings.public_base_url,
     ), transport=auth_transport)
-    real_owner = UUID(settings.real_owner_id) if not settings.mock_payment else None
+    legacy_owner = UUID(settings.real_owner_id) if settings.real_owner_id else None
+    codi_mode = "DEMO" if settings.mock_payment else ("REAL" if settings.pey_platform_enabled else "DISABLED")
 
-    def use_mock(user: AuthUser) -> bool:
-        return UUID(str(user.id)) != real_owner
+    def check_pos_post(request: Request) -> None:
+        browser_auth.check_post(request)
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise HTTPException(415, "Envía los datos como application/json.")
+
+    def require_codi_enabled() -> None:
+        if codi_mode == "DISABLED":
+            raise HTTPException(503, "CoDi real todavía no está habilitado. Puedes registrar ventas en efectivo.")
+
+    def load_bank_account(user_id: UUID) -> BankAccount | None:
+        with Session(engine) as session:
+            return read_bank_account(session, user_id, settings.mock_payment)
+
+    def has_active_bank_account(account: BankAccount | None) -> bool:
+        return account is not None and account.status == ACTIVE and account.pey_bank_account_id is not None
+
+    def read_mcp_account(user_id: UUID) -> dict:
+        account = load_bank_account(user_id)
+        return {"status": account.status if account else "NOT_LINKED", "codi_mode": codi_mode}
+
+    def read_mcp_daily_sales(user_id: UUID) -> dict:
+        bounds = today_bounds()
+        with Session(engine) as session:
+            return daily_totals(daily_charges(session, user_id, bounds), bounds)
+
+    def read_mcp_sale(user_id: UUID, reference: int) -> dict | None:
+        with Session(engine) as session:
+            charge = session.scalar(select(Charge).where(Charge.reference == reference, Charge.user_id == user_id))
+            if charge is None:
+                return None
+            return {
+                "encontrada": True,
+                "referencia": charge.reference,
+                "amount": charge.amount_cents / 100,
+                "payment_method": charge.payment_method,
+                "status": charge.status,
+                "is_mock": charge.is_mock,
+                "completed_at": to_iso(charge.completed_at),
+            }
+
+    mcp_access = MCPAccess.from_env()
+    mcp_endpoint = PrivateMCP(
+        mcp_access, settings.public_base_url, read_mcp_account, read_mcp_daily_sales, read_mcp_sale,
+    ) if mcp_access else None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if settings.database_path is not None and not settings.database_url:
             settings.database_path.parent.mkdir(parents=True, exist_ok=True)
             Base.metadata.create_all(engine)
-        async with httpx.AsyncClient(transport=pey_transport, timeout=httpx.Timeout(8.0, connect=3.0)) as client:
+        mcp_lifespan = mcp_endpoint.manager.run() if mcp_endpoint else nullcontext()
+        async with mcp_lifespan, httpx.AsyncClient(transport=pey_transport, timeout=httpx.Timeout(8.0, connect=3.0)) as client:
             _app.state.pey = client
             try:
                 yield
@@ -300,6 +554,8 @@ def create_app(
     )
     _app.mount("/static", StaticFiles(directory=STATIC, check_dir=False), name="static")
     _app.include_router(browser_auth.router)
+    if mcp_endpoint:
+        _app.add_route("/mcp", mcp_endpoint, methods=["GET", "POST", "DELETE"], include_in_schema=False)
 
     @_app.exception_handler(RequestValidationError)
     async def invalid_request(_request: Request, error: RequestValidationError):
@@ -326,7 +582,8 @@ def create_app(
     @_app.get("/salud")
     def health():
         with Session(engine) as session:
-            session.execute(select(Charge.id).limit(1))
+            session.execute(select(Charge.payment_method, Charge.request_id, Charge.pey_bank_account_id).limit(1))
+            session.execute(select(BankAccount.user_id).limit(1))
         return {"status": "ok"}
 
     @_app.get("/service-worker.js")
@@ -335,7 +592,74 @@ def create_app(
 
     @_app.get("/api/config")
     def configuration(user: AuthUser = Depends(browser_auth.require_user)):
-        return {"mock_payment": use_mock(user)}
+        available = codi_mode == "DEMO" or (
+            codi_mode == "REAL" and has_active_bank_account(load_bank_account(UUID(str(user.id))))
+        )
+        return {"mock_payment": settings.mock_payment, "codi_mode": codi_mode, "codi_available": available}
+
+    @_app.get("/api/bank-account")
+    def bank_account(user: AuthUser = Depends(browser_auth.require_user)):
+        return {"account": bank_account_state(load_bank_account(UUID(str(user.id))))}
+
+    @_app.post("/api/bank-account", status_code=201)
+    async def register_bank_account(payload: BankAccountInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        require_codi_enabled()
+        account = await run_in_threadpool(reserve_bank_registration, engine, UUID(str(user.id)), payload, settings.mock_payment)
+        if settings.mock_payment:
+            return {"account": bank_account_state(account)}
+
+        try:
+            result = await request.app.state.pey.post(
+                PEY_BANK_URL,
+                headers={"Authorization": f"Bearer {settings.pey_api_key}"},
+                json={"alias": "PuntoCero", "name": payload.holder_name, "clabe": payload.clabe, "entity": payload.entity},
+            )
+        except httpx.RequestError:
+            raise HTTPException(503, "No pudimos confirmar el alta con Pey. Contacta a soporte antes de reintentar.") from None
+        if result.status_code in {400, 401, 403, 429}:
+            # These responses explicitly reject the request. For uncertainty (timeouts, 5xx,
+            # malformed success) leave REGISTERING to prevent duplicate provider registrations.
+            await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, None)
+            if result.status_code == 400:
+                raise HTTPException(422, "Pey rechazó el registro. Revisa el nombre y la CLABE.")
+            if result.status_code == 429:
+                raise HTTPException(429, "Pey está recibiendo demasiadas solicitudes. Intenta más tarde.")
+            raise HTTPException(503, "Pey no autorizó el alta. Contacta a soporte.")
+        try:
+            result.raise_for_status()
+            registered = PeyBankResult.model_validate(result.json())
+            if registered.clabe is not None and registered.clabe != payload.clabe:
+                raise ValueError("Cuenta bancaria no coincide.")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(503, "No pudimos confirmar el alta con Pey. Contacta a soporte antes de reintentar.") from None
+        saved = await run_in_threadpool(update_bank_registration, engine, account, registered.codiStatus, registered.id)
+        return {"account": bank_account_state(saved)}
+
+    @_app.post("/api/bank-account/refresh")
+    async def refresh_bank_account(request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        account = await run_in_threadpool(load_bank_account, UUID(str(user.id)))
+        if settings.mock_payment or account is None or account.pey_bank_account_id is None:
+            return {"account": bank_account_state(account)}
+        require_codi_enabled()
+
+        account_id = account.pey_bank_account_id
+        try:
+            result = await request.app.state.pey.get(
+                f"{PEY_BANK_URL}/{account_id}", headers={"Authorization": f"Bearer {settings.pey_api_key}"},
+            )
+            if result.status_code == 404:
+                await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, account_id)
+            result.raise_for_status()
+            remote = PeyBankResult.model_validate(result.json())
+            if remote.id != account_id or (remote.clabe is not None and remote.clabe[-4:] != account.clabe_last4):
+                await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, account_id)
+                raise ValueError("Cuenta bancaria no coincide.")
+        except (httpx.HTTPError, ValueError):
+            raise HTTPException(502, "No pudimos verificar el estado de tu cuenta con Pey.") from None
+        saved = await run_in_threadpool(update_bank_registration, engine, account, remote.codiStatus, account_id)
+        return {"account": bank_account_state(saved)}
 
     def refresh_charge(session: Session, charge: Charge) -> Charge:
         deadline = charge.mock_due_at if charge.is_mock else charge.expires_at
@@ -350,7 +674,7 @@ def create_app(
 
     def get_public_charge(public_token: str) -> tuple[int, str, str | None, bool]:
         with Session(engine) as session:
-            charge = session.scalar(select(Charge).where(Charge.public_token == public_token))
+            charge = session.scalar(select(Charge).where(Charge.public_token == public_token, Charge.payment_method == CODI))
             if charge is None:
                 raise HTTPException(404, "No encontramos ese enlace de cobro.")
             charge = refresh_charge(session, charge)
@@ -373,11 +697,52 @@ def create_app(
             expires_at=None if is_mock else now + QR_DURATION,
         )
         with Session(engine, expire_on_commit=False) as session, session.begin():
+            if not is_mock:
+                account = read_bank_account(session, user_id, False)
+                if not has_active_bank_account(account):
+                    raise HTTPException(409, "Activa tu propia cuenta bancaria antes de generar un QR CoDi real.")
+                charge.pey_bank_account_id = account.pey_bank_account_id
             session.add(charge)
             session.flush()
             if charge.reference > 9_999_999:
                 raise HTTPException(503, "Se agotaron las referencias de cobro.")
         return charge
+
+    def record_cash(payload: CashSaleInput, user_id: UUID) -> tuple[Charge, bool]:
+        amount_cents = int(payload.amount * 100)
+        concept = payload.concept.strip() or "Venta en efectivo"
+        lookup = select(Charge).where(Charge.user_id == user_id, Charge.request_id == payload.request_id)
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            charge = session.scalar(lookup)
+            if charge is None:
+                now = time()
+                statement = insert_for(engine)(Charge).values(
+                    id=uuid4().hex, public_token=uuid4().hex, user_id=user_id,
+                    request_id=payload.request_id, payment_method=CASH, is_mock=False,
+                    amount_cents=amount_cents, concept=concept, status=COMPLETED,
+                    commission_saved_cents=0, created_at=now, completed_at=now,
+                )
+                created = session.scalar(statement.on_conflict_do_nothing(
+                    index_elements=[Charge.user_id, Charge.request_id],
+                ).returning(Charge))
+                if created is not None:
+                    if created.reference > 9_999_999:
+                        raise HTTPException(503, "Se agotaron las referencias de cobro.")
+                    return created, True
+                charge = session.scalar(lookup)
+            if charge is None:
+                raise HTTPException(503, "No pudimos confirmar la venta. Reintenta con la misma referencia.")
+            if charge.payment_method != CASH or charge.amount_cents != amount_cents or charge.concept != concept:
+                raise HTTPException(409, "Esta referencia ya se usó para una venta con otros datos.")
+            return charge, False
+
+    @_app.post("/api/cash-sales", status_code=201)
+    def cash_sale(payload: CashSaleInput, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        charge, created = record_cash(payload, UUID(str(user.id)))
+        if not created:
+            response.status_code = 200
+        return payment_state(charge, request, settings)
 
     def store_provider_result(charge: Charge, qr: PeyQR | None) -> Charge:
         with Session(engine, expire_on_commit=False) as session, session.begin():
@@ -391,13 +756,9 @@ def create_app(
 
     @_app.post("/api/charges", status_code=201)
     async def new_charge(payload: ChargeInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
-        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
-        if content_type != "application/json":
-            raise HTTPException(415, "Envía el cobro como application/json.")
-        origin = request.headers.get("origin")
-        if origin is not None and origin != settings.public_base_url.rstrip("/"):
-            raise HTTPException(403, "El origen de la solicitud no coincide con el del mostrador.")
-        is_mock = use_mock(user)
+        check_pos_post(request)
+        require_codi_enabled()
+        is_mock = settings.mock_payment
         charge = await run_in_threadpool(record_charge, payload, UUID(str(user.id)), is_mock)
         if not is_mock:
             try:
@@ -405,7 +766,8 @@ def create_app(
                     PEY_URL,
                     headers={"Authorization": f"Bearer {settings.pey_api_key}"},
                     json={"amount": charge.amount_cents / 100, "concept": charge.concept,
-                          "expiration": QR_DURATION, "numRef": str(charge.reference)},
+                          "expiration": QR_DURATION, "numRef": str(charge.reference),
+                          "bankAccountId": charge.pey_bank_account_id},
                 )
                 result.raise_for_status()
                 qr = PeyQR.model_validate(result.json())
@@ -452,7 +814,7 @@ def create_app(
     @_app.post("/api/webhooks/pey")
     async def pey_webhook(request: Request):
         if verifier is None:
-            raise HTTPException(404, "El webhook de Pey está inactivo en modo demo.")
+            raise HTTPException(404, "El webhook de Pey está inactivo.")
 
         body = bytearray()
         async for chunk in request.stream():
@@ -468,38 +830,33 @@ def create_app(
             payload = json.loads(body, parse_float=Decimal)
             if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
                 raise ValueError
-            if payload["type"] != "codi.qr.payment_received":
+            event_type = payload["type"]
+            if event_type == "bank.account.updated":
+                event = PeyBankEvent.model_validate(payload)
+            elif event_type == "codi.qr.payment_received":
+                event = PeyPaymentEvent.model_validate(payload)
+            else:
                 return {"status": "ignored"}
-            event = PeyPaymentEvent.model_validate(payload)
         except ValueError:
             raise HTTPException(400, "Datos de webhook inválidos.") from None
 
-        await run_in_threadpool(save_pey_payment, engine, event, request.headers["webhook-id"])
+        if isinstance(event, PeyBankEvent):
+            await run_in_threadpool(activate_bank_account, engine, event)
+        else:
+            await run_in_threadpool(save_pey_payment, engine, event, request.headers["webhook-id"], legacy_owner)
         return {"status": "ok"}
 
     @_app.get("/api/transactions")
     def transaction_history(request: Request, user: AuthUser = Depends(browser_auth.require_user)):
-        start_of_day = datetime.now(MEXICO_CITY).replace(hour=0, minute=0, second=0, microsecond=0)
-        start = start_of_day.timestamp()
-        end = (start_of_day + timedelta(days=1)).timestamp()
+        bounds = today_bounds()
         user_id = UUID(str(user.id))
-        is_mock = use_mock(user)
         with Session(engine) as session:
-            settle_due_charges(session, is_mock, user_id=user_id)
-            charges = session.scalars(select(Charge).where(
-                Charge.user_id == user_id,
-                Charge.is_mock == is_mock,
-                or_(
-                    (Charge.created_at >= start) & (Charge.created_at < end),
-                    (Charge.completed_at >= start) & (Charge.completed_at < end),
-                ),
-            ).order_by(Charge.created_at.desc())).all()
-            completed = [charge for charge in charges if charge.completed_at is not None and start <= charge.completed_at < end]
+            settle_due_charges(session, True, user_id=user_id)
+            settle_due_charges(session, False, user_id=user_id)
+            charges = daily_charges(session, user_id, bounds)
             return {
                 "transactions": [payment_state(charge, request, settings) for charge in charges],
-                "total_ventas": sum(charge.amount_cents for charge in completed) / 100,
-                "total_ahorrado_comisiones": sum(charge.commission_saved_cents for charge in completed) / 100,
-                "transacciones_exitosas": len(completed),
+                **daily_totals(charges, bounds),
             }
 
     def render_qr(status: str, qr_data: str | None, response: Response) -> Response:

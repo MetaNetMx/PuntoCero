@@ -3,6 +3,7 @@
 !requirements.txt
 !app.py
 !auth.py
+!private_mcp.py
 !supabase-ca.crt
 !static/
 !static/**

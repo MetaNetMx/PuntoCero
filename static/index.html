@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
   <meta name="theme-color" content="#122b24">
-  <meta name="description" content="Terminal de mostrador para cobrar con QR CoDi.">
+  <meta name="description" content="Caja de mostrador para registrar ventas en efectivo y cobrar con QR CoDi.">
   <title>PuntoCero · Terminal CoDi</title>
   <link rel="icon" href="/static/icon-192.png">
   <link rel="apple-touch-icon" href="/static/icon-192.png">
@@ -16,14 +16,10 @@
 <body>
   <header class="site-header">
     <div class="shell site-header-inner">
-      <a class="brand" href="#cobrar">
+      <a class="brand" id="brand-home" href="/">
         <span class="brand-mark" aria-hidden="true"></span>
         <span>PuntoCero</span>
       </a>
-      <nav class="top-nav" id="merchant-nav" aria-label="Navegación principal" hidden>
-        <a href="#cobrar">Cobrar</a>
-        <a href="#ventas">Ventas de hoy</a>
-      </nav>
       <span class="mode-chip" id="mode-chip" hidden>Conectando</span>
     </div>
   </header>
@@ -64,10 +60,15 @@
   </div>
 
   <main class="shell dashboard" id="merchant-view" hidden>
+    <nav class="merchant-nav" id="merchant-nav" aria-label="Navegación de PuntoCero">
+      <button type="button" data-section="cobrar" aria-current="page" aria-controls="cobrar">Caja</button>
+      <button type="button" data-section="ventas" aria-controls="ventas">Corte</button>
+      <button type="button" data-section="banco" aria-controls="banco">Activar cobros</button>
+    </nav>
+
     <section id="cobrar" aria-labelledby="charge-title" class="charge-panel">
       <div class="section-heading">
         <h1 id="charge-title" tabindex="-1">Nuevo cobro</h1>
-        <span class="method-label">QR CoDi</span>
       </div>
 
       <form id="charge-form">
@@ -99,18 +100,26 @@
           <button type="button" data-key="delete" aria-label="Borrar último dígito">⌫</button>
         </div>
 
-        <label class="sr-only" for="concept">Concepto (opcional)</label>
-        <input id="concept" name="concept" class="concept" type="text" maxlength="40" placeholder="Concepto (opcional)" autocomplete="off">
         <p id="charge-error" class="feedback error" role="alert" hidden></p>
-        <button class="button button-primary charge-button" id="submit-charge" type="submit" disabled>
-          <span id="submit-label">Generar QR</span><span aria-hidden="true">→</span>
-        </button>
+        <div class="charge-actions">
+          <button class="button button-secondary" id="submit-cash" type="button" disabled>Efectivo</button>
+          <button class="button button-primary" id="submit-charge" type="submit" aria-describedby="qr-policy" disabled>QR CoDi</button>
+        </div>
+        <div class="qr-policy" id="qr-policy" hidden>
+          <span id="qr-hint"></span>
+          <button class="text-button" id="qr-open-bank" type="button" hidden>Ver activación</button>
+        </div>
+        <details class="concept-details" id="concept-details">
+          <summary>Agregar concepto</summary>
+          <label class="sr-only" for="concept">Concepto (opcional)</label>
+          <input id="concept" name="concept" class="concept" type="text" maxlength="40" placeholder="Ej. Pedido de mostrador" autocomplete="off">
+        </details>
       </form>
     </section>
 
-    <section id="ventas" aria-labelledby="sales-title" class="sales-panel">
+    <section id="ventas" aria-labelledby="sales-title" class="sales-panel" hidden>
       <div class="section-heading sales-heading">
-        <h2 id="sales-title">Corte de hoy</h2>
+        <h2 id="sales-title" tabindex="-1">Corte de hoy</h2>
         <time id="business-day">Hoy</time>
       </div>
 
@@ -118,6 +127,14 @@
         <div class="summary-item summary-sales">
           <dt>Ventas cobradas</dt>
           <dd id="total-sales">—</dd>
+        </div>
+        <div class="summary-item">
+          <dt>Efectivo</dt>
+          <dd id="total-cash">—</dd>
+        </div>
+        <div class="summary-item">
+          <dt>QR CoDi</dt>
+          <dd id="total-codi">—</dd>
         </div>
         <div class="summary-item summary-saved">
           <dt>Ahorro estimado</dt>
@@ -128,6 +145,7 @@
           <dd id="total-paid">—</dd>
         </div>
       </dl>
+      <p class="demo-total" id="demo-total" hidden></p>
 
       <div class="activity">
         <div class="activity-header">
@@ -137,6 +155,43 @@
         <p class="activity-message" id="history-status" role="status">Cargando movimientos…</p>
         <ul class="transactions" id="transaction-list" aria-label="Movimientos de hoy" hidden></ul>
       </div>
+    </section>
+
+    <section id="banco" class="bank-panel" aria-labelledby="bank-title" hidden>
+      <div class="section-heading">
+        <h2 id="bank-title" tabindex="-1">Activar cobros</h2>
+      </div>
+      <div id="bank-status" class="bank-status" role="status">
+        <strong id="bank-status-title">Consultando disponibilidad…</strong>
+        <span id="bank-identity" hidden></span>
+        <span id="bank-status-description" hidden></span>
+      </div>
+      <form id="bank-form" class="bank-form" autocomplete="off" hidden>
+        <div class="auth-field">
+          <label for="bank-entity">Tipo de titular</label>
+          <select id="bank-entity" name="entity">
+            <option value="PERSON">Persona física</option>
+            <option value="BUSINESS">Empresa</option>
+          </select>
+        </div>
+        <div class="auth-field">
+          <label for="bank-holder">Nombre del titular o razón social</label>
+          <input id="bank-holder" name="holder_name" minlength="2" maxlength="120" autocomplete="off" required>
+        </div>
+        <div class="auth-field">
+          <label for="bank-clabe">CLABE interbancaria</label>
+          <input id="bank-clabe" name="clabe" inputmode="numeric" pattern="[0-9 ]+" maxlength="32" aria-describedby="bank-clabe-help" autocomplete="off" spellcheck="false" required>
+          <small id="bank-clabe-help">Ingresa los 18 dígitos de la cuenta receptora.</small>
+        </div>
+        <label class="bank-consent">
+          <input id="bank-consent" type="checkbox" name="consent" required>
+          <span id="bank-consent-text">Autorizo compartir el nombre del titular y la CLABE con Pey para registrar esta cuenta y recibir cobros CoDi.</span>
+        </label>
+        <button type="submit" class="button button-primary" id="bank-submit">Vincular cuenta</button>
+      </form>
+      <p id="bank-message" class="feedback error" role="alert" hidden></p>
+      <button type="button" class="button button-secondary" id="bank-refresh" hidden>Consultar estado</button>
+      <button type="button" class="button button-primary" id="bank-back" hidden>Volver a caja</button>
     </section>
   </main>
 

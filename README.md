@@ -1,13 +1,14 @@
 # PuntoCero
 
-Mostrador CoDi con un perfil por comercio. Las transacciones y el corte diario se guardan en Supabase Postgres. El corte usa el horario de Ciudad de México.
+Caja web para celular con registro de efectivo, cobros CoDi y un perfil por comercio. Las transacciones y el corte diario se guardan en Supabase Postgres. El corte usa el horario de Ciudad de México. Se puede agregar al inicio desde el navegador como PWA. La caja y el alta usan la API de PuntoCero, que también puede aprovechar una futura app móvil.
 
 ## Entrar y probar un cobro
 
 1. Abre el mostrador en el navegador. En **Crear cuenta**, escribe tu nombre, tu Gmail y una contraseña nueva para PuntoCero.
 2. Confirma el correo en el mismo navegador donde te registraste. Si el correo se solicita desde localhost, abre también el enlace en la misma computadora. En una instalación nueva, configura primero el remitente SMTP y la URL de confirmación que se describen abajo.
-3. Inicia sesión, pulsa **+$100**, **+$50** y **Generar QR**. Con MOCK_PAYMENT=true verás el cobro simulado de $150.00, con $6.09 de ahorro estimado y una venta en tu corte.
-4. Pulsa **Cerrar sesión**. El corte se vuelve a cargar desde Supabase la próxima vez que entres. Otra cuenta tiene su propio corte.
+3. Inicia sesión, escribe un monto y toca **Efectivo** para registrar una venta ya cobrada en mano. Para probar CoDi con `MOCK_PAYMENT=true`, toca **Cobrar con QR**. La confirmación de demo aparece por separado en **Corte** y no mueve dinero.
+4. En **Activar cobros** consulta el estado de la cuenta vinculada. Usa datos ficticios si estás probando el alta en modo demo.
+5. Pulsa **Cerrar sesión**. El corte se vuelve a cargar desde Supabase la próxima vez que entres. Otra cuenta tiene su propio corte.
 
 La voz depende de la síntesis disponible en el navegador. Si el servidor queda desconectado, es necesario recuperar la conexión para consultar o confirmar cobros. Los cobros de la versión anterior guardados en SQLite no se asignan a ningún usuario nuevo.
 
@@ -17,18 +18,19 @@ La voz depende de la síntesis disponible en el navegador. Si el servidor queda 
 | --- | --- | --- |
 | profiles | ID del usuario de Supabase Auth, nombre y fecha de alta. | Auth crea el perfil al registrar la cuenta. RLS permite leer el propio. |
 | transactions | Propietario, importe en centavos, concepto, referencia, estado, fechas, QR y ahorro. | RLS deja leer al dueño las columnas del historial. El backend crea y actualiza cobros. |
+| bank_accounts | Estado de activación, nombre del titular, últimos cuatro dígitos de la CLABE, fecha de consentimiento e ID de cuenta en Pey. | Solo el backend tiene acceso. El vendedor ve su estado en la caja. |
 | pey_payments | Datos mínimos de conciliación y claves únicas para deduplicar avisos de Pey. | Solo el backend tiene acceso. |
 
 La condición de propiedad es auth.uid() = user_id en transacciones y auth.uid() = id en perfiles. Anon no tiene acceso a las tablas. El backend valida la sesión y aplica el filtro de propietario también a cada consulta, imagen de QR privado y stream SSE. El enlace para el cliente usa otro identificador aleatorio y solo presenta el monto y el QR. La contraseña del usuario la maneja Supabase Auth. Las cookies de sesión son HttpOnly.
 
 ## Ejecutar el SQL en Supabase
 
-La migración ya está aplicada en el proyecto PuntoCero. Usa estos pasos en una base nueva.
+Aplica las migraciones antes de arrancar esta versión del servidor. Si la migración inicial ya está aplicada, empieza por la segunda.
 
 1. Abre el proyecto en Supabase y elige **SQL Editor** en la barra lateral.
-2. Pulsa **New query** y copia el contenido completo del [archivo de migración](supabase/migrations/20261119223456_initial_puntocero_auth_storage.sql) en el editor.
-3. Pulsa **Run**. Esta migración se aplica una vez y crea las tablas, los permisos, el rol del servidor y el disparador de perfiles.
-4. En **Table Editor**, elige el esquema **public** y comprueba que aparezcan profiles, transactions y pey_payments con RLS activado. En otra consulta puedes ejecutar [check_rls.sql](supabase/check_rls.sql). Espera el resultado **OK: perfiles, aislamiento y permisos de PuntoCero**. El script revierte sus datos ficticios.
+2. En una base nueva, pulsa **New query**, pega el contenido de la [migración inicial](supabase/migrations/20261119223456_initial_puntocero_auth_storage.sql) y pulsa **Run**. Esta migración crea las tablas originales, el rol del servidor y el disparador de perfiles.
+3. En otra consulta pega el contenido de la [migración de la caja y cuentas CoDi](supabase/migrations/20261121162846_mobile_checkout_codi_accounts.sql) y pulsa **Run**. Conserva el historial previo y añade las cuentas vinculadas y el método de pago de cada venta.
+4. En **Table Editor**, comprueba que `profiles`, `transactions`, `bank_accounts` y `pey_payments` tienen RLS. Ejecuta [check_rls.sql](supabase/check_rls.sql) en otra consulta. El script revierte sus datos ficticios.
 
 ## Configurar Auth y la conexión
 
@@ -49,7 +51,29 @@ En Railway usa el Dockerfile, un dominio HTTPS, **/salud** como comprobación de
 
 ## Activar cobros reales con Pey
 
-Configura PUBLIC_BASE_URL con el origen HTTPS, PEY_API_KEY, PEY_WEBHOOK_SECRET y PUNTOCERO_REAL_OWNER_ID con el UUID de la cuenta de comercio autorizada. Registra /api/webhooks/pey como destino del webhook. Al poner MOCK_PAYMENT=false, solo esa cuenta crea cobros reales y las demás conservan la simulación. [Guía de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/)
+1. Mantén `MOCK_PAYMENT=true` y `PEY_PLATFORM_ENABLED=false` mientras pruebas la caja. Para incorporar a otros comercios, confirma con Pey el acuerdo de plataforma y sus requisitos de alta, consentimiento y titularidad. [Términos de Pey](https://pey.mx/legal/terminos-api)
+2. Configura `PUBLIC_BASE_URL` con el origen HTTPS y registra `/api/webhooks/pey` como destino de los avisos. Carga `PEY_API_KEY` y `PEY_WEBHOOK_SECRET` en el gestor de secretos del servidor. Finalmente configura `PEY_PLATFORM_ENABLED=true` y `MOCK_PAYMENT=false`. [Guía de webhooks de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/)
+3. En **Activar cobros**, el vendedor captura el titular y la CLABE de su propia cuenta. La activación la valida Pey y puede tardar hasta cinco días hábiles. El servidor conserva solo los últimos cuatro dígitos. Los QR reales usan el identificador de la cuenta activa del vendedor. [Registro de cuentas en Pey](https://docs.pey.mx/docs/changelog/bank-accounts/)
+
+`PUNTOCERO_REAL_OWNER_ID` sirve para conciliar avisos de la versión anterior, que generaba QR para un único propietario. No habilita QR nuevos por sí mismo.
+
+## Conectar el MCP privado
+
+El endpoint `/mcp` usa Streamable HTTP y exige un token Bearer. Permite consultar `estado_cuenta_codi`, `resumen_ventas_hoy` y `estado_venta` para el UUID de un único usuario de Supabase configurado por quien administra PuntoCero. Usa la referencia numérica que aparece al cobrar o en el Corte para consultar una venta. El MCP lee las confirmaciones que ya constan en la base de datos.
+
+1. Genera un token aleatorio para conservarlo en el entorno del cliente. Este ejemplo imprime únicamente el hash que se configura en el servidor.
+
+   ~~~powershell
+   $env:PUNTOCERO_MCP_TOKEN = python -c "from secrets import token_urlsafe; print(token_urlsafe(32))"
+   python -c "import hashlib, os; print(hashlib.sha256(os.environ['PUNTOCERO_MCP_TOKEN'].encode()).hexdigest())"
+   ~~~
+
+2. Configura `PUNTOCERO_MCP_USER_ID` con el UUID del comercio autorizado y `PUNTOCERO_MCP_TOKEN_SHA256` con el hash. Reinicia el servidor. Sin ambas variables el endpoint queda deshabilitado.
+3. Desde el entorno que contiene `PUNTOCERO_MCP_TOKEN`, registra el servidor en Codex. Sustituye el dominio por el de tu mostrador HTTPS.
+
+   ~~~powershell
+   codex mcp add puntocero --url https://tu-dominio.example/mcp --bearer-token-env-var PUNTOCERO_MCP_TOKEN
+   ~~~
 
 ## Verificar y cambiar estilos
 
