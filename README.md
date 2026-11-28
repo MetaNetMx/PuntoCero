@@ -10,6 +10,8 @@ Caja web para celular con registro de efectivo, cobros CoDi y un perfil por come
 4. En **Activar cobros** consulta el estado de la cuenta vinculada. Usa datos ficticios si estás probando el alta en modo demo.
 5. Pulsa **Cerrar sesión**. El corte se vuelve a cargar desde Supabase la próxima vez que entres. Otra cuenta tiene su propio corte.
 
+Si olvidaste tu contraseña, pulsa **¿Olvidaste tu contraseña?** y solicita un enlace. Ábrelo en el mismo navegador donde lo solicitaste. **Continuar con Google** muestra el selector de cuentas cuando el proveedor está habilitado. Elige el Gmail de tu cuenta para acceder a tu comercio existente.
+
 La voz depende de la síntesis disponible en el navegador. Si el servidor queda desconectado, es necesario recuperar la conexión para consultar o confirmar cobros. Los cobros de la versión anterior guardados en SQLite no se asignan a ningún usuario nuevo.
 
 ## Tablas y reglas
@@ -35,6 +37,8 @@ Aplica las migraciones antes de arrancar esta versión del servidor. Si la migra
 ## Configurar Auth y la conexión
 
 - Activa **Email** y **Confirm email** en Supabase Auth. En **Authentication → URL Configuration**, establece la URL del mostrador como **Site URL** y agrega el origen con /auth/confirm a **Redirect URLs**. Ejemplo local: http://127.0.0.1:8768/auth/confirm.
+- El correo de recuperación usa el enlace `{{ .ConfirmationURL }}` de Supabase y comparte el destino `/auth/confirm` con el registro.
+- Para habilitar **Continuar con Google**, registra un cliente OAuth de tipo web en Google Auth Platform. Agrega el origen de PuntoCero y el callback `https://<proyecto>.supabase.co/auth/v1/callback`. Luego ingresa las credenciales de ese cliente en el proveedor Google de Supabase. [Guía de Supabase para Google](https://supabase.com/docs/guides/auth/social-sign-in/auth-google).
 - En **Authentication → Emails → SMTP Settings**, configura un remitente verificado y un proveedor SMTP. El correo predeterminado de Supabase solo entrega a miembros del equipo del proyecto. Consulta la [guía de SMTP de Supabase](https://supabase.com/docs/guides/auth/auth-smtp).
 - El servidor necesita SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY y DATABASE_URL. Toma el host y puerto de **Connect → Session pooler** y usa una conexión postgresql+psycopg con el rol puntocero_backend. En un proyecto nuevo el rol empieza sin permiso de login; un administrador debe aprovisionar una credencial aleatoria por separado. Guarda la conexión en un gestor de secretos o un archivo .env privado.
 - La app valida el certificado y el nombre del servidor de PostgreSQL con la [CA de Supabase](https://supabase.com/docs/guides/platform/ssl-enforcement). El certificado público va incluido en el repo.

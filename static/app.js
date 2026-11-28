@@ -14,8 +14,11 @@ const authForm = byId("auth-form");
 const authName = byId("auth-name");
 const authEmail = byId("auth-email");
 const authPassword = byId("auth-password");
+const authShowPassword = byId("auth-show-password");
 const authSubmit = byId("auth-submit");
 const authToggle = byId("auth-toggle");
+const authRecover = byId("auth-recover");
+const authGoogle = byId("auth-google");
 const logoutButton = byId("log-out");
 const logoutError = byId("logout-error");
 const merchantNavigation = byId("merchant-nav");
@@ -57,7 +60,7 @@ let spokenChargeId = null;
 let historyRequest = 0;
 let activeUser = null;
 let sessionVersion = 0;
-let signupMode = false;
+let authMode = "login";
 let authBusy = false;
 let sessionCheckQueued = false;
 
@@ -704,31 +707,55 @@ function setAuthMessage(message = "", error = false) {
 
 function setAuthBusy(busy) {
   authBusy = busy;
-  authSubmit.disabled = busy;
-  authToggle.disabled = busy;
-  logoutButton.disabled = busy;
+  for (const button of [authSubmit, authToggle, authRecover, authGoogle, logoutButton]) {
+    button.disabled = busy;
+  }
   if (!busy && sessionCheckQueued) {
     sessionCheckQueued = false;
     queueMicrotask(syncSession);
   }
 }
 
-function setAuthMode(signup, focus = false) {
-  signupMode = signup;
-  byId("auth-title").textContent = signup ? "Crea tu cuenta" : "Inicia sesión";
-  byId("auth-description").textContent = signup
-    ? "Usa tu correo de Gmail y crea una contraseña de al menos 8 caracteres para PuntoCero."
-    : "Abre tu terminal con tu correo y tu contraseña de PuntoCero.";
+function setPasswordVisible(visible) {
+  const label = visible ? "Ocultar" : "Mostrar";
+  authPassword.type = visible ? "text" : "password";
+  authShowPassword.textContent = label;
+  authShowPassword.setAttribute("aria-label", label + " contraseña");
+}
+
+function setAuthMode(mode, focus = false) {
+  authMode = mode;
+  const signup = mode === "signup";
+  const recover = mode === "recover";
+  const reset = mode === "reset";
+  const [title, description, submit] = {
+    login: ["Inicia sesión", "Abre tu terminal con tu cuenta de PuntoCero.", "Iniciar sesión"],
+    signup: ["Crea tu cuenta", "Usa tu correo de Gmail y crea una contraseña de al menos 8 caracteres.", "Crear mi cuenta"],
+    recover: ["Recupera tu contraseña", "Escribe el correo de tu cuenta para recibir un enlace de recuperación.", "Enviar enlace"],
+    reset: ["Crea una nueva contraseña", "Elige una contraseña de al menos 8 caracteres.", "Guardar contraseña"],
+  }[mode];
+  byId("auth-title").textContent = title;
+  byId("auth-description").textContent = description;
   byId("auth-name-field").hidden = !signup;
   authName.disabled = !signup;
   authName.required = signup;
+  byId("auth-email-field").hidden = reset;
+  authEmail.disabled = reset;
+  authEmail.required = !reset;
+  byId("auth-password-field").hidden = recover;
+  byId("auth-password-field").querySelector("label").textContent = reset ? "Nueva contraseña" : "Contraseña de PuntoCero";
+  authPassword.disabled = recover;
+  authPassword.required = !recover;
   authPassword.value = "";
-  authPassword.autocomplete = signup ? "new-password" : "current-password";
-  if (signup) authPassword.setAttribute("minlength", "8");
+  setPasswordVisible(false);
+  authPassword.autocomplete = signup || reset ? "new-password" : "current-password";
+  if (signup || reset) authPassword.setAttribute("minlength", "8");
   else authPassword.removeAttribute("minlength");
-  authSubmit.textContent = signup ? "Crear mi cuenta" : "Iniciar sesión";
-  authToggle.textContent = signup ? "Ya tengo cuenta" : "Crear cuenta";
-  if (focus) (signup ? authName : authEmail).focus();
+  authRecover.hidden = mode !== "login";
+  authGoogle.hidden = recover || reset;
+  authSubmit.textContent = submit;
+  authToggle.textContent = mode === "login" ? "Crear cuenta" : "Volver a iniciar sesión";
+  if (focus) (reset ? authPassword : signup ? authName : authEmail).focus();
 }
 
 function setSession(user, { message = "", error = false, focus = false } = {}) {
@@ -775,7 +802,7 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   byId("transaction-list").hidden = true;
 
   authForm.reset();
-  setAuthMode(false);
+  setAuthMode("login");
   setAuthMessage(message, error);
   if (signedIn) {
     selectSection("cobrar");
@@ -792,11 +819,19 @@ function confirmationMessage() {
   const url = new URL(location.href);
   const success = url.searchParams.get("confirmed") === "1";
   const failed = url.searchParams.get("confirmation") === "error";
-  if (success || failed) {
+  const google = url.searchParams.get("google");
+  const recovery = url.searchParams.get("recovery");
+  if (success || failed || google || recovery === "error") {
     url.searchParams.delete("confirmed");
     url.searchParams.delete("confirmation");
+    url.searchParams.delete("google");
+    if (recovery === "error") url.searchParams.delete("recovery");
     history.replaceState(history.state, "", url);
   }
+  if (recovery === "1") return { recovery: true };
+  if (recovery === "error") return { message: "El enlace venció o se abrió en otro navegador. Solicita uno nuevo aquí.", error: true };
+  if (google === "1") return { publish: true, focus: true };
+  if (google === "error") return { message: "No se completó el acceso con Google. Vuelve a intentarlo.", error: true };
   if (success) return { message: "Correo confirmado. Ya puedes iniciar sesión.", publish: true };
   if (failed) {
     return {
@@ -807,12 +842,20 @@ function confirmationMessage() {
   return {};
 }
 
-async function checkSession({ publish = false, ...options } = {}) {
+function closeRecoveryForm() {
+  const url = new URL(location.href);
+  url.searchParams.delete("recovery");
+  history.replaceState(history.state, "", url);
+  setAuthMode("login", true);
+}
+
+async function checkSession({ publish = false, recovery = false, ...options } = {}) {
   if (authBusy) return;
   setAuthBusy(true);
   try {
     const { user } = await getJSON("/api/auth/session");
     setSession(user, options);
+    if (recovery && !user) setAuthMode("reset", true);
     if (publish && user) sessionChannel?.postMessage("changed");
   } catch {
     setSession(null, { message: "No se pudo consultar tu sesión. Intenta iniciar sesión.", error: true });
@@ -849,7 +892,7 @@ function syncSession() {
     return;
   }
   setSession(null, { message: "Comprobando tu sesión…" });
-  checkSession();
+  checkSession(confirmationMessage());
 }
 
 async function submitAuth(event) {
@@ -857,7 +900,9 @@ async function submitAuth(event) {
   if (authBusy) return;
   const email = authEmail.value.trim().toLowerCase();
   const password = authPassword.value;
-  const isSignup = signupMode;
+  if (authMode === "recover") return requestRecovery(email);
+  if (authMode === "reset") return saveNewPassword(password);
+  const isSignup = authMode === "signup";
   const name = authName.value.trim();
   if (isSignup && (!email.endsWith("@gmail.com") || name.length < 2 || [...password].length < 8)) {
     setAuthMessage("Ingresa tu nombre, un correo @gmail.com y una contraseña de al menos 8 caracteres.", true);
@@ -879,13 +924,73 @@ async function submitAuth(event) {
       setSession(result.user, { focus: true });
       sessionChannel?.postMessage("changed");
     } else if (isSignup && result.confirmation_required) {
-      setAuthMode(false);
+      setAuthMode("login");
       setAuthMessage("Revisa tu Gmail y abre el enlace de confirmación en este navegador. Después podrás entrar a PuntoCero.");
     } else {
       setAuthMessage("No se pudo iniciar sesión. Intenta de nuevo.", true);
     }
   } catch (error) {
     setAuthMessage(authFailure(error.status, isSignup), true);
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+async function requestRecovery(email) {
+  setAuthBusy(true);
+  setAuthMessage("Solicitando el enlace…");
+  try {
+    await postJSON("/api/auth/recover", { email });
+    setAuthMessage("Si ese correo está registrado, recibirás un enlace. Ábrelo en este mismo navegador. Si no lo ves, revisa Correo no deseado.");
+  } catch (error) {
+    setAuthMessage(authFailure(error.status, false), true);
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+async function saveNewPassword(password) {
+  if ([...password].length < 8) {
+    setAuthMessage("Usa una contraseña de al menos 8 caracteres.", true);
+    return;
+  }
+  if (new TextEncoder().encode(password).length > 72) {
+    setAuthMessage("La contraseña es demasiado larga. Prueba con menos caracteres.", true);
+    return;
+  }
+  setAuthBusy(true);
+  setAuthMessage("Guardando contraseña…");
+  try {
+    await postJSON("/api/auth/reset", { password });
+    closeRecoveryForm();
+    setAuthMessage("Contraseña actualizada. Ya puedes iniciar sesión.");
+  } catch (error) {
+    if (error.status === 401) {
+      closeRecoveryForm();
+      setAuthMode("recover", true);
+      setAuthMessage("El enlace venció. Solicita uno nuevo.", true);
+    } else if (error.status === 400 || error.status === 422) {
+      setAuthMessage("Elige una contraseña distinta y más segura.", true);
+    } else {
+      setAuthMessage(authFailure(error.status, false), true);
+    }
+  } finally {
+    setAuthBusy(false);
+  }
+}
+
+async function signInWithGoogle() {
+  if (authBusy) return;
+  setAuthBusy(true);
+  setAuthMessage("Abriendo el selector de Google…");
+  try {
+    const { url } = await postJSON("/api/auth/google", {});
+    location.assign(url);
+  } catch (error) {
+    const message = error.status === 409
+      ? "El acceso con Google aún no está disponible. Puedes entrar con tu correo."
+      : authFailure(error.status, false);
+    setAuthMessage(message, true);
   } finally {
     setAuthBusy(false);
   }
@@ -908,8 +1013,15 @@ async function logOut() {
 }
 
 authForm.addEventListener("submit", submitAuth);
+authShowPassword.addEventListener("click", () => setPasswordVisible(authPassword.type === "password"));
+authGoogle.addEventListener("click", signInWithGoogle);
+authRecover.addEventListener("click", () => {
+  setAuthMode("recover", true);
+  setAuthMessage();
+});
 authToggle.addEventListener("click", () => {
-  setAuthMode(!signupMode, true);
+  if (authMode === "reset") closeRecoveryForm();
+  else setAuthMode(authMode === "login" ? "signup" : "login", true);
   setAuthMessage();
 });
 logoutButton.addEventListener("click", logOut);

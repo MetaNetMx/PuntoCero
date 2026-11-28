@@ -34,18 +34,23 @@
           <label for="auth-name">Tu nombre</label>
           <input id="auth-name" name="name" autocomplete="name" minlength="2" maxlength="60" disabled>
         </div>
-        <div class="auth-field">
+        <div class="auth-field" id="auth-email-field">
           <label for="auth-email">Correo</label>
           <input id="auth-email" name="email" type="email" autocomplete="username" placeholder="tu.correo@gmail.com" maxlength="254" required>
         </div>
-        <div class="auth-field">
+        <div class="auth-field" id="auth-password-field">
           <label for="auth-password">Contraseña de PuntoCero</label>
-          <input id="auth-password" name="password" type="password" autocomplete="current-password" required>
+          <div class="password-control">
+            <input id="auth-password" name="password" type="password" autocomplete="current-password" required>
+            <button class="text-button" id="auth-show-password" type="button" aria-controls="auth-password" aria-label="Mostrar contraseña">Mostrar</button>
+          </div>
         </div>
+        <button class="text-button auth-link" id="auth-recover" type="button" disabled>¿Olvidaste tu contraseña?</button>
         <p id="auth-message" class="feedback" role="status">Comprobando tu sesión…</p>
         <button class="button button-primary" id="auth-submit" type="submit" disabled>Iniciar sesión</button>
       </form>
 
+      <button class="button button-secondary" id="auth-google" type="button" disabled>Continuar con Google</button>
       <button class="text-button auth-toggle" type="button" id="auth-toggle" disabled>Crear cuenta</button>
     </section>
   </main>

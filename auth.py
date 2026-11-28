@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from secrets import token_urlsafe
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validat
 
 AUTH_CACHE = {"Cache-Control": "no-store, private"}
 SESSION_COOKIE_AGE = 30 * 24 * 60 * 60
+RECOVERY_COOKIE_AGE = 10 * 60
 INVALID_SESSION_STATUS = {400, 401, 403, 404}
 TOKEN_PATTERN = r"^[A-Za-z0-9_.-]+$"
 
@@ -50,14 +51,27 @@ class AuthUser(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
-class LoginInput(BaseModel):
+def pkce_pair() -> tuple[str, str]:
+    verifier = token_urlsafe(48)
+    challenge = urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+class EmailInput(BaseModel):
     email: str = Field(pattern=r"^[^\s@]+@[^\s@]+\.[^\s@]+$", max_length=254)
-    password: SecretStr = Field(min_length=1, max_length=512)
 
     @field_validator("email", mode="before")
     @classmethod
     def normalize_email(cls, value):
         return value.strip().lower() if isinstance(value, str) else value
+
+
+class LoginInput(EmailInput):
+    password: SecretStr = Field(min_length=1, max_length=512)
+
+
+class ResetInput(BaseModel):
+    password: SecretStr = Field(min_length=8, max_length=72)
 
 
 class SignupInput(LoginInput):
@@ -110,6 +124,7 @@ class BrowserAuth:
         self.access_cookie = f"{prefix}puntocero_access"
         self.refresh_cookie = f"{prefix}puntocero_refresh"
         self.verifier_cookie = f"{prefix}puntocero_pkce"
+        self.recovery_cookie = f"{prefix}puntocero_recovery"
 
         @asynccontextmanager
         async def lifespan(_app):
@@ -125,6 +140,9 @@ class BrowserAuth:
         self.router = APIRouter(lifespan=lifespan, route_class=AuthRoute)
         self.router.add_api_route("/api/auth/signup", self.signup, methods=["POST"], status_code=201)
         self.router.add_api_route("/api/auth/login", self.login, methods=["POST"])
+        self.router.add_api_route("/api/auth/google", self.google, methods=["POST"])
+        self.router.add_api_route("/api/auth/recover", self.recover, methods=["POST"])
+        self.router.add_api_route("/api/auth/reset", self.reset_password, methods=["POST"])
         self.router.add_api_route("/api/auth/session", self.session, methods=["GET"])
         self.router.add_api_route("/api/auth/logout", self.logout, methods=["POST"])
         self.router.add_api_route("/auth/confirm", self.confirm, methods=["GET"], response_class=RedirectResponse)
@@ -260,8 +278,7 @@ class BrowserAuth:
         if len(password.encode("utf-8")) > 72:
             raise HTTPException(400, "Usa una contraseña más corta.")
 
-        verifier = token_urlsafe(48)
-        challenge = urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+        verifier, challenge = pkce_pair()
         upstream = await self.call(
             "POST", "signup", params={"redirect_to": f"{self.public_base_url}/auth/confirm"},
             json={"email": payload.email, "password": password, "data": {"name": payload.name},
@@ -300,6 +317,56 @@ class BrowserAuth:
             raise HTTPException(401, "El correo o la contraseña son incorrectos.")
         return {"user": await self.establish_session(self.parse_object(upstream), response)}
 
+    async def google(self, request: Request, response: Response):
+        self.check_post(request)
+        upstream = await self.call("GET", "settings")
+        if not upstream.is_success:
+            raise HTTPException(502, "No se pudo consultar el acceso con Google.")
+        providers = self.parse_object(upstream).get("external")
+        if not isinstance(providers, dict) or providers.get("google") is not True:
+            raise HTTPException(409, "El acceso con Google aún no está habilitado.")
+        verifier, challenge = pkce_pair()
+        self.set_cookie(response, self.verifier_cookie, f"google.{verifier}", 15 * 60)
+        query = urlencode({
+            "provider": "google",
+            "redirect_to": f"{self.public_base_url}/auth/confirm",
+            "code_challenge": challenge,
+            "code_challenge_method": "s256",
+            "prompt": "select_account",
+        })
+        return {"url": f"{self.supabase_url}/auth/v1/authorize?{query}"}
+
+    async def recover(self, payload: EmailInput, request: Request, response: Response):
+        self.check_post(request)
+        verifier, challenge = pkce_pair()
+        upstream = await self.call(
+            "POST", "recover", params={"redirect_to": f"{self.public_base_url}/auth/confirm"},
+            json={"email": payload.email, "code_challenge": challenge, "code_challenge_method": "s256"},
+        )
+        if not upstream.is_success and self.error_code(upstream) != "user_not_found":
+            raise HTTPException(502, "No se pudo solicitar el correo de recuperación.")
+        self.set_cookie(response, self.verifier_cookie, f"recovery.{verifier}", 60 * 60)
+        self.delete_cookie(response, self.recovery_cookie)
+        return {"ok": True}
+
+    async def reset_password(self, payload: ResetInput, request: Request, response: Response):
+        self.check_post(request)
+        token = self.read_token(request, self.recovery_cookie, 3800)
+        if not token:
+            raise HTTPException(401, "Solicita un nuevo enlace de recuperación.")
+        password = payload.password.get_secret_value()
+        if len(password.encode("utf-8")) > 72:
+            raise HTTPException(400, "Usa una contraseña más corta.")
+        upstream = await self.call("PUT", "user", access_token=token, json={"password": password})
+        if not upstream.is_success:
+            if upstream.status_code in {401, 403}:
+                raise HTTPException(401, "Solicita un nuevo enlace de recuperación.")
+            if self.error_code(upstream) in {"weak_password", "same_password"}:
+                raise HTTPException(400, "Elige una contraseña distinta y más segura.")
+            raise HTTPException(502, "No se pudo guardar la nueva contraseña.")
+        self.delete_cookie(response, self.recovery_cookie)
+        return {"ok": True}
+
     async def session(self, request: Request, response: Response):
         return {"user": await self.user_from_cookies(request, response)}
 
@@ -322,23 +389,38 @@ class BrowserAuth:
                 await self.revoke(tokens.access_token)
         self.clear_session(response)
         self.delete_cookie(response, self.verifier_cookie)
+        self.delete_cookie(response, self.recovery_cookie)
         return {"user": None}
 
     async def confirm(self, request: Request, code: str | None = None):
-        redirect = RedirectResponse("/?confirmation=error", status_code=303, headers={"Referrer-Policy": "no-referrer"})
-        verifier = self.read_token(request, self.verifier_cookie, 128)
-        self.delete_cookie(redirect, self.verifier_cookie)
+        value = self.read_token(request, self.verifier_cookie, 128) or ""
+        flow, separator, verifier = value.partition(".")
+        if not separator:
+            flow, verifier = "signup", value
+        failures = {"signup": "/?confirmation=error", "google": "/?google=error", "recovery": "/?recovery=error"}
+        redirect = RedirectResponse(failures.get(flow, failures["signup"]), status_code=303,
+                                    headers={"Referrer-Policy": "no-referrer"})
         if not code or len(code) > 128 or not verifier:
             return redirect
+        self.delete_cookie(redirect, self.verifier_cookie)
 
         try:
             upstream = await self.call(
                 "POST", "token", params={"grant_type": "pkce"},
                 json={"auth_code": code, "code_verifier": verifier},
             )
-            if upstream.is_success:
-                await self.establish_session(self.parse_object(upstream), redirect)
-                redirect.headers["Location"] = "/?confirmed=1"
+            if not upstream.is_success:
+                return redirect
+            payload = self.parse_object(upstream)
+            if flow == "recovery":
+                tokens = self.tokens(payload)
+                self.clear_session(redirect)
+                self.set_cookie(redirect, self.recovery_cookie, tokens.access_token,
+                                min(tokens.expires_in, RECOVERY_COOKIE_AGE))
+                redirect.headers["Location"] = "/?recovery=1"
+            else:
+                await self.establish_session(payload, redirect)
+                redirect.headers["Location"] = "/?google=1" if flow == "google" else "/?confirmed=1"
         except HTTPException:
             return redirect
         return redirect
