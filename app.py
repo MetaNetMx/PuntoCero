@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from time import time
@@ -38,6 +39,7 @@ from private_mcp import MCPAccess, PrivateMCP
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
+PAGE_ASSETS = ("tailwind.css", "styles.css", "app.js")
 LOCAL_ORIGIN = "http://127.0.0.1:8768"
 MEXICO_CITY = ZoneInfo("America/Mexico_City")
 PEY_ROOT = "https://api.pey.mx"
@@ -473,6 +475,8 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
+    asset_revision = sha256(b"\0".join((STATIC / name).read_bytes() for name in PAGE_ASSETS)).hexdigest()[:16]
+    index_html = (STATIC / "index.html").read_text(encoding="utf-8").replace("__ASSET_VERSION__", asset_revision)
     if settings.database_url:
         engine = create_engine(
             settings.database_url, pool_pre_ping=True, pool_size=5, max_overflow=3, hide_parameters=True,
@@ -577,7 +581,13 @@ def create_app(
 
     @_app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html")
+        return HTMLResponse(index_html)
+
+    @_app.api_route("/assets/{version}/{name}", methods=["GET", "HEAD"])
+    def page_asset(version: str, name: str):
+        if version != asset_revision or name not in PAGE_ASSETS:
+            raise HTTPException(404, headers=NO_STORE)
+        return FileResponse(STATIC / name, headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     @_app.get("/salud")
     def health():

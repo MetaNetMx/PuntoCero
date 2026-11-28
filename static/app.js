@@ -751,7 +751,7 @@ function setAuthMode(mode, focus = false) {
   authPassword.autocomplete = signup || reset ? "new-password" : "current-password";
   if (signup || reset) authPassword.setAttribute("minlength", "8");
   else authPassword.removeAttribute("minlength");
-  authRecover.hidden = mode !== "login";
+  authRecover.hidden = recover || reset;
   authGoogle.hidden = recover || reset;
   authSubmit.textContent = submit;
   authToggle.textContent = mode === "login" ? "Crear cuenta" : "Volver a iniciar sesión";
@@ -988,7 +988,7 @@ async function signInWithGoogle() {
     location.assign(url);
   } catch (error) {
     const message = error.status === 409
-      ? "El acceso con Google aún no está disponible. Puedes entrar con tu correo."
+      ? "El acceso con Google aún no está disponible. Puedes recuperar tu contraseña por correo."
       : authFailure(error.status, false);
     setAuthMessage(message, true);
   } finally {

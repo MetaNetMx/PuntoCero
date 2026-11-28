@@ -1,6 +1,7 @@
 import base64
 import hmac
 import json
+import re
 import sqlite3
 import time
 import unittest
@@ -85,6 +86,22 @@ class PuntoCeroApiTests(unittest.TestCase):
 
     def unexpected_pey_request(self, request):
         self.fail(f"Petición inesperada a Pey: {request.method} {request.url.path}")
+
+    def test_page_uses_versioned_assets_and_rejects_unknown_revisions(self):
+        with TestClient(self.mock_app()) as client:
+            page = client.get("/")
+            self.assertEqual(page.headers["Cache-Control"], "no-store")
+            assets = re.findall(r'/assets/([0-9a-f]{16})/(app\.js|styles\.css|tailwind\.css)', page.text)
+            self.assertEqual({name for _, name in assets}, {"app.js", "styles.css", "tailwind.css"})
+            self.assertEqual(len({version for version, _ in assets}), 1)
+            for version, name in assets:
+                response = client.get(f"/assets/{version}/{name}")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("immutable", response.headers["Cache-Control"])
+                self.assertEqual(response.content, client.get(f"/static/{name}").content)
+            missing = client.get("/assets/old/app.js")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.headers["Cache-Control"], "no-store")
 
     def real_app(self):
         provider_accounts = {}
