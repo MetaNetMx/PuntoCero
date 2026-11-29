@@ -828,8 +828,8 @@ function confirmationMessage() {
     if (recovery === "error") url.searchParams.delete("recovery");
     history.replaceState(history.state, "", url);
   }
-  if (recovery === "1") return { recovery: true };
-  if (recovery === "error") return { message: "El enlace venció o se abrió en otro navegador. Solicita uno nuevo aquí.", error: true };
+  if (recovery === "1") return { recoveryMode: "reset" };
+  if (recovery === "error") return { recoveryMode: "recover", message: "El enlace venció o ya se usó. Solicita uno nuevo.", error: true };
   if (google === "1") return { publish: true, focus: true };
   if (google === "error") return { message: "No se completó el acceso con Google. Vuelve a intentarlo.", error: true };
   if (success) return { message: "Correo confirmado. Ya puedes iniciar sesión.", publish: true };
@@ -849,13 +849,13 @@ function closeRecoveryForm() {
   setAuthMode("login", true);
 }
 
-async function checkSession({ publish = false, recovery = false, ...options } = {}) {
+async function checkSession({ publish = false, recoveryMode, ...options } = {}) {
   if (authBusy) return;
   setAuthBusy(true);
   try {
     const { user } = await getJSON("/api/auth/session");
     setSession(user, options);
-    if (recovery && !user) setAuthMode("reset", true);
+    if (recoveryMode && !user) setAuthMode(recoveryMode, true);
     if (publish && user) sessionChannel?.postMessage("changed");
   } catch {
     setSession(null, { message: "No se pudo consultar tu sesión. Intenta iniciar sesión.", error: true });
@@ -941,7 +941,7 @@ async function requestRecovery(email) {
   setAuthMessage("Solicitando el enlace…");
   try {
     await postJSON("/api/auth/recover", { email });
-    setAuthMessage("Si ese correo está registrado, recibirás un enlace. Ábrelo en este mismo navegador. Si no lo ves, revisa Correo no deseado.");
+    setAuthMessage("Si ese correo está registrado, recibirás un enlace para crear una nueva contraseña. Si no lo ves, revisa Correo no deseado.");
   } catch (error) {
     setAuthMessage(authFailure(error.status, false), true);
   } finally {

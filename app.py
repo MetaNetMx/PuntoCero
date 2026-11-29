@@ -5,7 +5,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import sha256
@@ -70,6 +70,7 @@ class Settings:
     database_url: str = ""
     supabase_url: str = ""
     supabase_publishable_key: str = ""
+    auth_recovery_secret: str = field(default="", repr=False)
     mock_payment: bool = True
     mock_delay: float = 3.0
     pey_api_key: str = ""
@@ -84,6 +85,7 @@ class Settings:
             database_url=os.getenv("DATABASE_URL", "").strip(),
             supabase_url=os.getenv("SUPABASE_URL", "").strip(),
             supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
+            auth_recovery_secret=os.getenv("AUTH_RECOVERY_SECRET", "").strip(),
             mock_payment=environment_flag("MOCK_PAYMENT", True),
             pey_api_key=os.getenv("PEY_API_KEY", "").strip(),
             pey_webhook_secret=os.getenv("PEY_WEBHOOK_SECRET", "").strip(),
@@ -488,6 +490,7 @@ def create_app(
     browser_auth = BrowserAuth(AuthSettings(
         supabase_url=settings.supabase_url,
         supabase_publishable_key=settings.supabase_publishable_key,
+        recovery_secret=settings.auth_recovery_secret,
         public_base_url=settings.public_base_url,
     ), transport=auth_transport)
     legacy_owner = UUID(settings.real_owner_id) if settings.real_owner_id else None

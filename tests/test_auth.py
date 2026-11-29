@@ -13,6 +13,7 @@ from auth import AuthSettings, AuthUser, BrowserAuth
 ORIGIN = "https://puntocero.example"
 SUPABASE_URL = "https://provider.example"
 PUBLISHABLE = "sb_publishable_placeholder"
+RECOVERY_SECRET = "fixture-recovery-secret-for-isolated-tests"
 CREDENTIALS = {"email": "comercio@gmail.com", "password": "demo-password"}
 SIGNUP = {**CREDENTIALS, "name": "La Esquina"}
 UPSTREAM_USER = {"id": "ad1d1991-4bd6-4ea3-8de4-493f88c91245", "email": CREDENTIALS["email"],
@@ -30,7 +31,8 @@ class BrowserAuthTests(unittest.TestCase):
             self.assertEqual(request.headers["apikey"], PUBLISHABLE)
             return upstream_handler(request)
 
-        auth = BrowserAuth(AuthSettings(SUPABASE_URL, PUBLISHABLE, origin), transport=httpx.MockTransport(upstream))
+        settings = AuthSettings(SUPABASE_URL, PUBLISHABLE, origin, recovery_secret=RECOVERY_SECRET)
+        auth = BrowserAuth(settings, transport=httpx.MockTransport(upstream))
         app = FastAPI()
         app.include_router(auth.router)
 
@@ -40,14 +42,18 @@ class BrowserAuthTests(unittest.TestCase):
 
         return auth, TestClient(app, base_url=origin)
 
-    def test_recovery_session_can_change_password_without_signing_in(self):
+    def test_recovery_link_works_in_a_new_browser_without_signing_in(self):
         challenge = None
+        callback = None
+        used = False
 
         def upstream(request):
-            nonlocal challenge
+            nonlocal challenge, callback, used
             data = json.loads(request.content)
             if request.url.path == "/auth/v1/recover":
-                self.assertEqual(request.url.params["redirect_to"], f"{ORIGIN}/auth/confirm")
+                callback = httpx.URL(request.url.params["redirect_to"])
+                self.assertEqual((callback.host, callback.path), ("puntocero.example", "/auth/confirm"))
+                self.assertRegex(callback.params["recovery_request"], r"^[A-Za-z0-9_-]{43}$")
                 self.assertEqual(data["email"], CREDENTIALS["email"])
                 self.assertEqual(data["code_challenge_method"], "s256")
                 challenge = data["code_challenge"]
@@ -55,7 +61,9 @@ class BrowserAuthTests(unittest.TestCase):
             if request.url.path == "/auth/v1/token":
                 self.assertEqual(request.url.params["grant_type"], "pkce")
                 digest = sha256(data["code_verifier"].encode("ascii")).digest()
-                self.assertEqual(urlsafe_b64encode(digest).decode("ascii").rstrip("="), challenge)
+                if used or urlsafe_b64encode(digest).decode("ascii").rstrip("=") != challenge:
+                    return httpx.Response(400, json={"error_code": "bad_code_verifier"})
+                used = True
                 return httpx.Response(200, json=TOKENS)
             self.assertEqual((request.method, request.url.path), ("PUT", "/auth/v1/user"))
             self.assertEqual(request.headers["Authorization"], "Bearer mock.access.jwt")
@@ -68,16 +76,24 @@ class BrowserAuthTests(unittest.TestCase):
             self.assertEqual(client.post("/api/auth/reset", json=reset).status_code, 401)
             result = client.post("/api/auth/recover", json={"email": CREDENTIALS["email"]})
             self.assertEqual(result.json(), {"ok": True})
-            self.assertIn("HttpOnly", result.headers["Set-Cookie"])
-            result = client.get("/auth/confirm?code=recover-once", follow_redirects=False)
+            self.assertNotIn(auth.verifier_cookie, client.cookies)
+
+        with TestClient(client.app, base_url=ORIGIN) as browser:
+            self.assertNotIn(auth.verifier_cookie, browser.cookies)
+            wrong = callback.copy_merge_params({"recovery_request": "a" * 43, "code": "recover-once"})
+            self.assertEqual(browser.get(str(wrong), follow_redirects=False).headers["Location"], "/?recovery=error")
+            self.assertNotIn(auth.recovery_cookie, browser.cookies)
+            link = str(callback.copy_add_param("code", "recover-once"))
+            result = browser.get(link, follow_redirects=False)
             self.assertEqual(result.headers["Location"], "/?recovery=1")
-            self.assertIn(auth.recovery_cookie, client.cookies)
-            self.assertNotIn(auth.access_cookie, client.cookies)
-            self.assertNotIn(auth.refresh_cookie, client.cookies)
-            self.assertEqual(client.get("/private").status_code, 401)
-            self.assertEqual(client.post("/api/auth/reset", json=reset).json(), {"ok": True})
-            self.assertNotIn(auth.recovery_cookie, client.cookies)
-            self.assertEqual(client.post("/api/auth/reset", json=reset).status_code, 401)
+            self.assertIn(auth.recovery_cookie, browser.cookies)
+            self.assertNotIn(auth.access_cookie, browser.cookies)
+            self.assertNotIn(auth.refresh_cookie, browser.cookies)
+            self.assertEqual(browser.get("/private").status_code, 401)
+            self.assertEqual(browser.post("/api/auth/reset", json=reset).json(), {"ok": True})
+            self.assertNotIn(auth.recovery_cookie, browser.cookies)
+            self.assertEqual(browser.get(link, follow_redirects=False).headers["Location"], "/?recovery=error")
+            self.assertEqual(browser.post("/api/auth/reset", json=reset).status_code, 401)
 
     def test_google_prompts_for_an_account_and_verifies_the_callback_session(self):
         enabled = False

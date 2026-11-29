@@ -7,6 +7,7 @@ from base64 import urlsafe_b64encode
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
+from hmac import digest
 from secrets import token_urlsafe
 from urllib.parse import urlencode, urlsplit
 
@@ -23,6 +24,7 @@ SESSION_COOKIE_AGE = 30 * 24 * 60 * 60
 RECOVERY_COOKIE_AGE = 10 * 60
 INVALID_SESSION_STATUS = {400, 401, 403, 404}
 TOKEN_PATTERN = r"^[A-Za-z0-9_.-]+$"
+RECOVERY_REQUEST_PATTERN = r"[A-Za-z0-9_-]{43}"
 
 
 def normalize_origin(value: str) -> str:
@@ -43,6 +45,7 @@ class AuthSettings:
     supabase_url: str
     supabase_publishable_key: str = field(repr=False)
     public_base_url: str
+    recovery_secret: str = field(default="", repr=False)
 
 
 class AuthUser(BaseModel):
@@ -51,10 +54,8 @@ class AuthUser(BaseModel):
     name: str = Field(min_length=1, max_length=60)
 
 
-def pkce_pair() -> tuple[str, str]:
-    verifier = token_urlsafe(48)
-    challenge = urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
-    return verifier, challenge
+def pkce_challenge(verifier: str) -> str:
+    return urlsafe_b64encode(sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
 
 
 class EmailInput(BaseModel):
@@ -115,6 +116,9 @@ class BrowserAuth:
     def __init__(self, settings: AuthSettings, *, transport: httpx.AsyncBaseTransport | None = None):
         self.supabase_url = normalize_origin(settings.supabase_url)
         self.public_base_url = normalize_origin(settings.public_base_url)
+        self.recovery_secret = settings.recovery_secret.encode("utf-8")
+        if self.recovery_secret and len(self.recovery_secret) < 32:
+            raise ValueError("AUTH_RECOVERY_SECRET debe tener al menos 32 bytes.")
         key = settings.supabase_publishable_key.strip()
         if not key or key.startswith("sb_secret_"):
             raise ValueError("Configura una clave publicable de Supabase para Auth.")
@@ -278,11 +282,11 @@ class BrowserAuth:
         if len(password.encode("utf-8")) > 72:
             raise HTTPException(400, "Usa una contraseña más corta.")
 
-        verifier, challenge = pkce_pair()
+        verifier = token_urlsafe(48)
         upstream = await self.call(
             "POST", "signup", params={"redirect_to": f"{self.public_base_url}/auth/confirm"},
             json={"email": payload.email, "password": password, "data": {"name": payload.name},
-                  "code_challenge": challenge, "code_challenge_method": "s256"},
+                  "code_challenge": pkce_challenge(verifier), "code_challenge_method": "s256"},
         )
         if not upstream.is_success:
             code = self.error_code(upstream)
@@ -325,27 +329,34 @@ class BrowserAuth:
         providers = self.parse_object(upstream).get("external")
         if not isinstance(providers, dict) or providers.get("google") is not True:
             raise HTTPException(409, "El acceso con Google aún no está habilitado.")
-        verifier, challenge = pkce_pair()
+        verifier = token_urlsafe(48)
         self.set_cookie(response, self.verifier_cookie, f"google.{verifier}", 15 * 60)
         query = urlencode({
             "provider": "google",
             "redirect_to": f"{self.public_base_url}/auth/confirm",
-            "code_challenge": challenge,
+            "code_challenge": pkce_challenge(verifier),
             "code_challenge_method": "s256",
             "prompt": "select_account",
         })
         return {"url": f"{self.supabase_url}/auth/v1/authorize?{query}"}
 
+    def recovery_verifier(self, recovery_request: str) -> str:
+        # The email carries only the request ID. Supabase still requires its one-time code.
+        return digest(self.recovery_secret, f"puntocero:recovery:{recovery_request}".encode("ascii"), "sha256").hex()
+
     async def recover(self, payload: EmailInput, request: Request, response: Response):
         self.check_post(request)
-        verifier, challenge = pkce_pair()
+        if not self.recovery_secret:
+            raise HTTPException(503, "La recuperación de contraseña aún no está disponible.")
+        recovery_request = token_urlsafe(32)
+        verifier = self.recovery_verifier(recovery_request)
+        callback = f"{self.public_base_url}/auth/confirm?recovery_request={recovery_request}"
         upstream = await self.call(
-            "POST", "recover", params={"redirect_to": f"{self.public_base_url}/auth/confirm"},
-            json={"email": payload.email, "code_challenge": challenge, "code_challenge_method": "s256"},
+            "POST", "recover", params={"redirect_to": callback},
+            json={"email": payload.email, "code_challenge": pkce_challenge(verifier), "code_challenge_method": "s256"},
         )
         if not upstream.is_success and self.error_code(upstream) != "user_not_found":
             raise HTTPException(502, "No se pudo solicitar el correo de recuperación.")
-        self.set_cookie(response, self.verifier_cookie, f"recovery.{verifier}", 60 * 60)
         self.delete_cookie(response, self.recovery_cookie)
         return {"ok": True}
 
@@ -392,17 +403,22 @@ class BrowserAuth:
         self.delete_cookie(response, self.recovery_cookie)
         return {"user": None}
 
-    async def confirm(self, request: Request, code: str | None = None):
+    async def confirm(self, request: Request, code: str | None = None, recovery_request: str | None = None):
         value = self.read_token(request, self.verifier_cookie, 128) or ""
         flow, separator, verifier = value.partition(".")
         if not separator:
             flow, verifier = "signup", value
+        if recovery_request is not None:
+            flow = "recovery"
+            verifier = (self.recovery_verifier(recovery_request)
+                        if self.recovery_secret and re.fullmatch(RECOVERY_REQUEST_PATTERN, recovery_request) else "")
         failures = {"signup": "/?confirmation=error", "google": "/?google=error", "recovery": "/?recovery=error"}
         redirect = RedirectResponse(failures.get(flow, failures["signup"]), status_code=303,
                                     headers={"Referrer-Policy": "no-referrer"})
         if not code or len(code) > 128 or not verifier:
             return redirect
-        self.delete_cookie(redirect, self.verifier_cookie)
+        if recovery_request is None:
+            self.delete_cookie(redirect, self.verifier_cookie)
 
         try:
             upstream = await self.call(
