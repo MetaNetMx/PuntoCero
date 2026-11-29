@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -418,6 +419,22 @@ class PuntoCeroApiTests(unittest.TestCase):
             refreshed = client.post("/api/bank-account/refresh", headers=owner_headers, json={})
             self.assertEqual(refreshed.json()["account"]["status"], "ACTIVE")
             self.assertFalse(self.create_charge(client, headers=owner_headers)["is_mock"])
+
+    def test_bank_registration_reports_save_conflict_without_resubmitting_to_pey(self):
+        headers = self.session_headers("alfa", hosted=True)
+        payload = {"holder_name": "Tienda Alfa", "clabe": ALFA_CLABE, "consent": True}
+        with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
+            with patch("app.update_bank_registration") as save_account:
+                save_account.side_effect = lambda engine, account, status, bank_id: account
+                response = client.post("/api/bank-account", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 503)
+                save_account.assert_called_once()
+
+            account = client.get("/api/bank-account", headers=headers).json()["account"]
+            self.assertEqual(account["status"], "REGISTERING")
+            self.assertIs(account["can_retry"], False)
+            retry = client.post("/api/bank-account", headers=headers, json=payload)
+            self.assertEqual(retry.status_code, 409)
 
     def test_pey_qr_uses_the_active_account_and_webhook_requires_its_bank_qr_and_amount(self):
         mock_headers = self.session_headers()

@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from qrcode.image.svg import SvgPathFillImage
-from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, update
+from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
@@ -296,7 +296,14 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
     }
 
 
+def preserve_bank_timestamp_precision(session: Session) -> None:
+    # PostgreSQL can round float output. The bank update compares the timestamp exactly.
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SET LOCAL extra_float_digits = 3"))
+
+
 def read_bank_account(session: Session, user_id: UUID, is_mock: bool) -> BankAccount | None:
+    preserve_bank_timestamp_precision(session)
     return session.get(BankAccount, (user_id, is_mock))
 
 
@@ -365,6 +372,7 @@ def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, 
     }
     statement = insert_for(engine)(BankAccount).values(user_id=user_id, is_mock=is_mock, **values)
     with Session(engine, expire_on_commit=False) as session, session.begin():
+        preserve_bank_timestamp_precision(session)
         account = session.scalar(statement.on_conflict_do_update(
             index_elements=[BankAccount.user_id, BankAccount.is_mock],
             set_=values,
@@ -378,6 +386,7 @@ def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, 
 def update_bank_registration(engine, account: BankAccount, status: str, bank_id: str | None) -> BankAccount:
     # Keep changes supplied by a concurrent signed webhook ahead of an older read from Pey.
     with Session(engine, expire_on_commit=False) as session, session.begin():
+        preserve_bank_timestamp_precision(session)
         statement = update(BankAccount).where(
             BankAccount.user_id == account.user_id,
             BankAccount.is_mock == account.is_mock,
@@ -666,6 +675,8 @@ def create_app(
         except (httpx.HTTPError, ValueError):
             raise HTTPException(503, "No pudimos confirmar el alta con Pey. Contacta a soporte antes de reintentar.") from None
         saved = await run_in_threadpool(update_bank_registration, engine, account, registered.codiStatus, registered.id)
+        if saved.pey_bank_account_id != registered.id:
+            raise HTTPException(503, "No pudimos guardar el alta de Pey. Contacta a soporte antes de reintentar.")
         return {"account": bank_account_state(saved)}
 
     @_app.post("/api/bank-account/refresh")
