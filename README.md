@@ -55,9 +55,9 @@ En Railway usa el Dockerfile, un dominio HTTPS, **/salud** como comprobación de
 
 ## Activar cobros reales con Pey
 
-1. Mantén `MOCK_PAYMENT=true` y `PEY_PLATFORM_ENABLED=false` mientras pruebas la caja. Para incorporar a otros comercios, confirma con Pey el acuerdo de plataforma y sus requisitos de alta, consentimiento y titularidad. [Términos de Pey](https://pey.mx/legal/terminos-api)
-2. Configura `PUBLIC_BASE_URL` con el origen HTTPS y registra `/api/webhooks/pey` como destino de los avisos. Carga `PEY_API_KEY` y `PEY_WEBHOOK_SECRET` en el gestor de secretos del servidor. Finalmente configura `PEY_PLATFORM_ENABLED=true` y `MOCK_PAYMENT=false`. [Guía de webhooks de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/)
-3. En **Activar cobros**, el vendedor captura el titular y la CLABE de su propia cuenta. La activación la valida Pey y puede tardar hasta cinco días hábiles. El servidor conserva solo los últimos cuatro dígitos. Los QR reales usan el identificador de la cuenta activa del vendedor. [Registro de cuentas en Pey](https://docs.pey.mx/docs/changelog/bank-accounts/)
+1. Para un piloto, usa las credenciales del negocio titular y configura `PUNTOCERO_PILOT_OWNER_ID` con el UUID de su usuario de Supabase. Mantén `PEY_PLATFORM_ENABLED=false`. Los demás comercios siguen en demo. Para incorporar comercios con credenciales de la plataforma, confirma con Pey el acuerdo y configura `PEY_PLATFORM_ENABLED=true` con `PUNTOCERO_PILOT_OWNER_ID` vacío. [Términos de Pey](https://pey.mx/legal/terminos-api)
+2. Configura `PUBLIC_BASE_URL` con el origen HTTPS y registra `/api/webhooks/pey` como destino de los avisos en la API key del negocio. Guarda `PEY_API_KEY` y `PEY_WEBHOOK_SECRET` en el gestor de secretos del servidor. Activa el modo real con `MOCK_PAYMENT=false` cuando los datos estén configurados. [Guía de webhooks de Pey](https://docs.pey.mx/docs/tutorials/getting-started/set-up-webhooks/)
+3. En **Activar cobros**, el vendedor captura el titular y la CLABE de su propia cuenta. La activación la valida Pey y puede tardar hasta cinco días hábiles. PuntoCero conserva solo los últimos cuatro dígitos de la CLABE y genera QR reales con el identificador de la cuenta activa. [Registro de cuentas en Pey](https://docs.pey.mx/docs/tutorials/getting-started/create-an-api-key/)
 
 `PUNTOCERO_REAL_OWNER_ID` sirve para conciliar avisos de la versión anterior, que generaba QR para un único propietario. No habilita QR nuevos por sí mismo.
 

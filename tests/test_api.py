@@ -103,7 +103,7 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertEqual(missing.status_code, 404)
             self.assertEqual(missing.headers["Cache-Control"], "no-store")
 
-    def real_app(self):
+    def real_app(self, *, pilot_owner_id=""):
         provider_accounts = {}
         candidate_ids = {ALFA_CLABE: ALFA_BANK_ID, BETA_CLABE: BETA_BANK_ID}
 
@@ -133,7 +133,8 @@ class PuntoCeroApiTests(unittest.TestCase):
 
         settings = self.settings(
             mock_payment=False,
-            pey_platform_enabled=True,
+            pey_platform_enabled=not pilot_owner_id,
+            pilot_owner_id=pilot_owner_id,
             pey_api_key="pey-test-only",
             pey_webhook_secret=TEST_WEBHOOK_SECRET,
             public_base_url=HOSTED_ORIGIN,
@@ -392,6 +393,31 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertIs(config["codi_available"], False)
             unavailable = client.post("/api/charges", headers=headers, json={"amount": 10})
             self.assertEqual(unavailable.status_code, 503, unavailable.text)
+
+    def test_pilot_keeps_other_commerces_in_demo_and_requires_owner_bank_activation(self):
+        owner_headers = self.session_headers("alfa", hosted=True)
+        other_headers = self.session_headers("beta", hosted=True)
+        with TestClient(self.real_app(pilot_owner_id=ALFA["id"]), base_url=HOSTED_ORIGIN) as client:
+            self.assertEqual(client.get("/api/config", headers=owner_headers).json(), {
+                "mock_payment": False, "codi_mode": "REAL", "codi_available": False,
+            })
+            self.assertEqual(client.get("/api/config", headers=other_headers).json(), {
+                "mock_payment": True, "codi_mode": "DEMO", "codi_available": True,
+            })
+            self.assertEqual(client.post("/api/charges", headers=owner_headers, json={"amount": 10}).status_code, 409)
+
+            other = self.register_bank_account(client, headers=other_headers, holder_name="Otro comercio", clabe=BETA_CLABE)
+            self.assertTrue(other["is_mock"])
+            self.assertTrue(self.create_charge(client, headers=other_headers)["is_mock"])
+
+            owner = self.register_bank_account(client, headers=owner_headers, holder_name="Tienda piloto", clabe=ALFA_CLABE)
+            self.assertFalse(owner["is_mock"])
+            self.assertEqual(owner["status"], "PENDING")
+            self.assertEqual(client.post("/api/charges", headers=owner_headers, json={"amount": 10}).status_code, 409)
+
+            refreshed = client.post("/api/bank-account/refresh", headers=owner_headers, json={})
+            self.assertEqual(refreshed.json()["account"]["status"], "ACTIVE")
+            self.assertFalse(self.create_charge(client, headers=owner_headers)["is_mock"])
 
     def test_pey_qr_uses_the_active_account_and_webhook_requires_its_bank_qr_and_amount(self):
         mock_headers = self.session_headers()
