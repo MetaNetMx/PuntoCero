@@ -5,6 +5,7 @@
 !app.py
 !auth.py
 !private_mcp.py
+!ratelimit.py
 !supabase-ca.crt
 !static/
 !static/**
