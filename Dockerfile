@@ -10,7 +10,7 @@ COPY static ./static
 COPY start-hosted.sh .
 
 # El proceso no necesita privilegios de root; si una dependencia se ve comprometida, el daño queda acotado.
-RUN useradd --system --no-create-home puntocero
+RUN sed -i 's/\r$//' start-hosted.sh && useradd --system --no-create-home puntocero
 USER puntocero
 
 CMD ["sh", "./start-hosted.sh"]
