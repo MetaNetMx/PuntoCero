@@ -53,6 +53,7 @@ const statusLabels = {
 let amountInput = "";
 let submitting = false;
 let currentCharge = null;
+let activeCustomerPhone = "";
 let watcher = null;
 let cashAttempt = null;
 // Conserva el request_id de un QR cuyo envío quedó en duda, para que reintentar recupere el mismo QR.
@@ -361,38 +362,58 @@ function renderPayment(charge) {
   saving.textContent = saving.hidden ? "" : "Ahorro estimado: " + money.format(charge.commission_saved);
 
   byId("payment-share").hidden = !showQr || !paymentURL;
-  if (paymentURL) paymentLink.href = paymentURL;
-  byId("push-rescue").hidden = !(isPush && isPending);
+  if (paymentURL) {
+    paymentLink.href = paymentURL;
+    const shareMsg = "Pago de " + money.format(charge.amount) + " con CoDi (ref. " + charge.reference +
+      "). Abre el enlace para ver el QR: " + paymentURL;
+    byId("share-payment").href = whatsappURL(shareMsg, activeCustomerPhone);
+  }
+  const showPushRescue = isPush && isPending;
+  byId("push-rescue").hidden = !showPushRescue;
+  if (showPushRescue) {
+    const phoneForWa = activeCustomerPhone && charge.customer_phone_last4 && activeCustomerPhone.endsWith(charge.customer_phone_last4)
+      ? activeCustomerPhone
+      : "";
+    const pushMsg = [
+      "Te envié un cobro CoDi de " + money.format(charge.amount) + " MXN (Ref. " + charge.reference + ").",
+      "Si no te apareció la alerta, abre tu app bancaria → CoDi® → Mensajes de cobro / Cobros pendientes (BBVA, Santander, Banorte, Banco Azteca, Banamex) y autoriza el pago.",
+      "Tip: si tienes CoDi en varios bancos, revisa el último donde lo activaste.",
+    ].join("\n");
+    byId("share-push-guide").href = whatsappURL(pushMsg, phoneForWa);
+  }
   byId("fallback-push-qr").disabled = submitting || codiConfig?.codi_available !== true;
   byId("finish-payment").hidden = isPending;
   byId("cancel-payment").hidden = !isPending || isCash;
 }
 
+function whatsappURL(message, phone10 = "") {
+  const clean = /^\d{10}$/.test(phone10) ? "52" + phone10 : "";
+  return "https://wa.me/" + clean + "?text=" + encodeURIComponent(message);
+}
+
+function openWhatsApp(message, phone10 = "") {
+  const target = whatsappURL(message, phone10);
+  const popup = window.open(target, "_blank", "noopener,noreferrer");
+  if (!popup) {
+    const link = document.createElement("a");
+    link.href = target;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.click();
+  }
+}
+
 function shareText(text, url, title) {
-  if (typeof navigator.share === "function") {
-    navigator.share(url ? { title, text, url } : { title, text }).catch(() => {});
+  const message = url ? text + " " + url : text;
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+  if (isMobile && typeof navigator.share === "function") {
+    navigator.share(url ? { title, text, url } : { title, text }).catch((err) => {
+      if (err && err.name === "AbortError") return;
+      openWhatsApp(message);
+    });
     return;
   }
-  const message = url ? text + " " + url : text;
-  window.open("https://wa.me/?text=" + encodeURIComponent(message), "_blank", "noopener");
-}
-
-function sharePayment() {
-  const url = currentCharge && visiblePaymentURL(currentCharge.payment_url);
-  if (!url) return;
-  const text = "Pago de " + money.format(currentCharge.amount) + " con CoDi (ref. " + currentCharge.reference +
-    "). Abre el enlace para ver el QR:";
-  shareText(text, url, "Cobro PuntoCero");
-}
-
-function sharePushGuide() {
-  if (!currentCharge || currentCharge.payment_method !== "CODI_PUSH") return;
-  const lines = [
-    "Te envié un cobro CoDi de " + money.format(currentCharge.amount) + " MXN (Ref. " + currentCharge.reference + ").",
-    "Si no te apareció la alerta, abre tu app bancaria → CoDi® → Mensajes de cobro / Cobros pendientes (BBVA, Santander, Banorte, Banco Azteca, Banamex) y autoriza el pago.",
-    "Tip: si tienes CoDi en varios bancos, revisa el último donde lo activaste.",
-  ];
-  shareText(lines.join("\n"), null, "Cobro CoDi PuntoCero");
+  openWhatsApp(message);
 }
 
 async function fallbackPushToQr() {
@@ -746,6 +767,7 @@ async function createSale(method) {
     if (version !== sessionVersion) return;
     cashAttempt = null;
     codiAttempt = null;
+    activeCustomerPhone = "";
     currentCharge = charge;
     openPayment();
     if (charge.status === "PENDING") {
@@ -788,6 +810,7 @@ function clearCharge() {
   stopWatching();
   stopCountdown();
   currentCharge = null;
+  activeCustomerPhone = "";
   cashAttempt = null;
   codiAttempt = null;
   spokenChargeId = null;
@@ -800,6 +823,8 @@ function clearCharge() {
   if (paymentDialog.open) paymentDialog.close();
   paymentImage.removeAttribute("src");
   byId("payment-link").removeAttribute("href");
+  byId("share-payment").removeAttribute("href");
+  byId("share-push-guide").removeAttribute("href");
   for (const id of ["payment-amount", "payment-description", "payment-reference", "payment-saving"]) {
     byId(id).textContent = "";
   }
@@ -860,6 +885,7 @@ async function submitDirectPush(event) {
     }, { timeout: 25000 });
     if (version !== sessionVersion) return;
     if (pushDialog.open) pushDialog.close();
+    activeCustomerPhone = phone;
     currentCharge = charge;
     openPayment();
     if (charge.status === "PENDING") {
@@ -1083,6 +1109,7 @@ async function chargeCreditTab(tab, kind) {
     const endpoint = "/api/credit-tabs/" + encodeURIComponent(tab.id) + (kind === "push" ? "/charge-push" : "/charge-qr");
     const charge = await postJSON(endpoint, { request_id: cashRequestId() }, { timeout: 25000 });
     if (version !== sessionVersion) return;
+    activeCustomerPhone = "";
     currentCharge = charge;
     openPayment();
     if (charge.status === "PENDING") {
@@ -1700,8 +1727,6 @@ paymentDialog.addEventListener("close", () => {
 });
 byId("finish-payment").addEventListener("click", nextCharge);
 byId("cancel-payment").addEventListener("click", cancelCharge);
-byId("share-payment").addEventListener("click", sharePayment);
-byId("share-push-guide").addEventListener("click", sharePushGuide);
 byId("fallback-push-qr").addEventListener("click", fallbackPushToQr);
 byId("refresh-sales").addEventListener("click", refreshSales);
 byId("share-sales").addEventListener("click", shareSales);

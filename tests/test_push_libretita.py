@@ -467,12 +467,19 @@ class CoDiPushAndLibretitaTests(unittest.TestCase):
                     page.wait_for_selector("#push-rescue:not([hidden])", timeout=5000)
                     self.assertTrue(page.locator("#share-push-guide").is_visible())
                     self.assertTrue(page.locator("#fallback-push-qr").is_visible())
+                    push_wa_href = page.get_attribute("#share-push-guide", "href") or ""
+                    self.assertTrue(push_wa_href.startswith("https://wa.me/523322450793?text="))
+                    self.assertEqual(page.get_attribute("#share-push-guide", "target"), "_blank")
 
                     # 1-tap fallback a QR CoDi sin perder la venta.
                     page.click("#fallback-push-qr")
                     page.wait_for_selector("#payment-visual:not([hidden])", timeout=5000)
                     self.assertTrue(page.locator("#push-rescue").is_hidden())
                     self.assertTrue(page.locator("#payment-share").is_visible())
+                    qr_wa_href = page.get_attribute("#share-payment", "href") or ""
+                    self.assertTrue(qr_wa_href.startswith("https://wa.me/523322450793?text="))
+                    self.assertEqual(page.get_attribute("#share-payment", "target"), "_blank")
+                    self.assertIn("%2Fpago%2F", qr_wa_href)
                     self.assertEqual(console_errors, [])
                 finally:
                     browser.close()
