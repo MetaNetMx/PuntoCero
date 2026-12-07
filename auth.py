@@ -17,6 +17,8 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
 
+from ratelimit import RateLimiter
+
 
 AUTH_CACHE = {"Cache-Control": "no-store, private"}
 SESSION_COOKIE_AGE = 30 * 24 * 60 * 60
@@ -42,6 +44,8 @@ class AuthSettings:
     supabase_url: str
     supabase_publishable_key: str = field(repr=False)
     public_base_url: str
+    # Vacío acepta cualquier correo. Muchos comercios usan Hotmail, Outlook o Yahoo, no sólo Gmail.
+    allowed_email_domains: tuple[str, ...] = ()
 
 
 class AuthUser(BaseModel):
@@ -105,6 +109,10 @@ class BrowserAuth:
         if not key or key.startswith("sb_secret_"):
             raise ValueError("Configura una clave publicable de Supabase para Auth.")
 
+        self.allowed_email_domains = frozenset(domain.strip().lower() for domain in settings.allowed_email_domains if domain.strip())
+        # Frenan la fuerza bruta contra una cuenta y los registros repetidos hacia un mismo correo.
+        self.login_limiter = RateLimiter(limit=10, window_seconds=15 * 60)
+        self.signup_limiter = RateLimiter(limit=3, window_seconds=60 * 60)
         self.secure = self.public_base_url.startswith("https://")
         prefix = "__Host-" if self.secure else ""
         self.access_cookie = f"{prefix}puntocero_access"
@@ -254,8 +262,10 @@ class BrowserAuth:
 
     async def signup(self, payload: SignupInput, request: Request, response: Response):
         self.check_post(request)
-        if payload.email.rsplit("@", 1)[1] != "gmail.com":
-            raise HTTPException(400, "Usa una dirección de Gmail para registrar tu negocio.")
+        if self.allowed_email_domains and payload.email.rsplit("@", 1)[1] not in self.allowed_email_domains:
+            raise HTTPException(400, "Ese dominio de correo no está habilitado para registrar negocios.")
+        if not self.signup_limiter.allow(payload.email):
+            raise HTTPException(429, "Ya pediste varios registros para este correo. Revisa tu bandeja o espera una hora.")
         password = payload.password.get_secret_value()
         if len(password.encode("utf-8")) > 72:
             raise HTTPException(400, "Usa una contraseña más corta.")
@@ -290,6 +300,8 @@ class BrowserAuth:
 
     async def login(self, payload: LoginInput, request: Request, response: Response):
         self.check_post(request)
+        if not self.login_limiter.allow(payload.email):
+            raise HTTPException(429, "Demasiados intentos para este correo. Espera 15 minutos y vuelve a intentar.")
         upstream = await self.call(
             "POST", "token", params={"grant_type": "password"},
             json={"email": payload.email, "password": payload.password.get_secret_value()},

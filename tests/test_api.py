@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -89,6 +90,7 @@ class PuntoCeroApiTests(unittest.TestCase):
     def real_app(self):
         provider_accounts = {}
         candidate_ids = {ALFA_CLABE: ALFA_BANK_ID, BETA_CLABE: BETA_BANK_ID}
+        self.qr_requests = {}
 
         def pey_stub(request):
             self.assertEqual(request.url.host, "api.pey.mx")
@@ -112,6 +114,10 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertEqual(payload["concept"], "Pedido 42")
             self.assertEqual(payload["expiration"], 600)
             self.assertRegex(payload["numRef"], r"^[0-9]{1,7}$")
+            # Pey entrega un id distinto por QR; el primero de cada cuenta conserva el id fijo de las pruebas.
+            issued = self.qr_requests.get(qr_id, 0)
+            self.qr_requests[qr_id] = issued + 1
+            qr_id = qr_id if not issued else f"{qr_id}-{issued}"
             return httpx.Response(201, json={"id": qr_id, "qrString": PEY_QR_PAYLOAD.replace(PEY_QR_ID, qr_id)})
 
         settings = self.settings(
@@ -451,19 +457,33 @@ class PuntoCeroApiTests(unittest.TestCase):
             response = client.post(webhook_path, content=body, headers=bad_headers)
             self.assertEqual(response.status_code, 401, response.text)
 
+            # Un rechazo definitivo se confirma con 200 para que Pey no reintente sin fin, pero queda
+            # registrado para conciliar a mano. Un QR todavía desconocido sigue pidiendo reintento (503).
             for field, value, status in (
-                ("amount", 140, 409),
-                ("bankAccountId", BETA_BANK_ID, 409),
-                ("bankAccountId", None, 409),
+                ("amount", 140, 200),
+                ("bankAccountId", BETA_BANK_ID, 200),
+                ("bankAccountId", None, 200),
                 ("codiQrId", "QR_NOT_REGISTERED", 503),
             ):
                 with self.subTest(field=field, value=value):
                     altered = {**pey_event, field: value}
                     if value is None:
                         altered.pop(field)
-                    wrong_body, wrong_headers = signed_webhook(altered, f"evt_mismatch_{field}_{status}")
+                    wrong_body, wrong_headers = signed_webhook(altered, f"evt_mismatch_{field}_{value}")
                     mismatch = client.post(webhook_path, content=wrong_body, headers=wrong_headers)
                     self.assertEqual(mismatch.status_code, status, mismatch.text)
+                    if status == 200:
+                        self.assertEqual(mismatch.json(), {"status": "rejected"})
+            with closing(sqlite3.connect(self.database_path)) as database:
+                rejections = database.execute(
+                    "SELECT webhook_id, codi_qr_id, bank_account_id, amount_cents "
+                    "FROM pey_webhook_rejections ORDER BY webhook_id"
+                ).fetchall()
+            self.assertEqual(rejections, [
+                ("evt_mismatch_amount_140", PEY_QR_ID, ALFA_BANK_ID, 14000),
+                (f"evt_mismatch_bankAccountId_{BETA_BANK_ID}", PEY_QR_ID, BETA_BANK_ID, 15025),
+                ("evt_mismatch_bankAccountId_None", PEY_QR_ID, None, 15025),
+            ])
             self.assertEqual(client.get(charge_path, headers=owner_headers).json()["status"], "PENDING")
             self.assertEqual(client.get(beta_charge_path, headers=beta_headers).json()["status"], "PENDING")
 
@@ -488,3 +508,126 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertEqual({sale["id"] for sale in daily["transactions"]}, {charge["id"], previous_demo["id"]})
             with closing(sqlite3.connect(self.database_path)) as database:
                 self.assertEqual(database.execute("SELECT count(*) FROM pey_payments").fetchone()[0], 1)
+
+    # --- Auditoría 2026-11: flujo de dinero ---------------------------------------------------
+
+    def activate_alfa(self, client, headers):
+        self.register_bank_account(client, headers=headers, holder_name="Tienda Alfa", clabe=ALFA_CLABE)
+        refreshed = client.post("/api/bank-account/refresh", headers=headers, json={})
+        self.assertEqual(refreshed.json()["account"]["status"], "ACTIVE", refreshed.text)
+
+    def move_expiration(self, charge_id, seconds_ago):
+        with closing(sqlite3.connect(self.database_path)) as database, database:
+            database.execute(
+                "UPDATE transactions SET expires_at = ? WHERE id = ?", (time.time() - seconds_ago, charge_id)
+            )
+
+    def payment_event(self, charge, qr_id, transaction_id):
+        return {
+            "amount": charge["amount"], "bankAccountId": ALFA_BANK_ID, "codiQrId": qr_id,
+            "datePaid": int(time.time()), "transactionId": transaction_id, "type": "codi.qr.payment_received",
+        }
+
+    def test_payment_after_qr_expiry_is_still_accepted_and_never_shown_as_failed_too_early(self):
+        headers = self.session_headers("alfa", hosted=True)
+        with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
+            self.activate_alfa(client, headers)
+            charge = self.create_charge(client, headers=headers)
+            path = f"/api/charges/{charge['id']}"
+            self.assertIs(charge["qr_expired"], False)
+
+            # El QR venció hace 30 s: ya no se muestra, pero el cobro espera un aviso tardío.
+            self.move_expiration(charge["id"], 30)
+            waiting = client.get(path, headers=headers).json()
+            self.assertEqual(waiting["status"], "PENDING")
+            self.assertIs(waiting["qr_expired"], True)
+            self.assertEqual(client.get(f"{path}/qr", headers=headers).status_code, 409)
+            public = client.get(urlsplit(charge["payment_url"]).path)
+            self.assertIn("venció", public.text)
+            self.assertIn('http-equiv="refresh"', public.text)
+
+            body, signed = signed_webhook(self.payment_event(charge, PEY_QR_ID, "TX_LATE_1"), "evt_late_1")
+            self.assertEqual(client.post("/api/webhooks/pey", content=body, headers=signed).status_code, 200)
+            self.assertEqual(client.get(path, headers=headers).json()["status"], "COMPLETED")
+
+            # Pasado el periodo de gracia sí se da por no completado; un pago aún más tardío se registra igual.
+            late = self.create_charge(client, headers=headers)
+            late_path = f"/api/charges/{late['id']}"
+            self.move_expiration(late["id"], 121)
+            self.assertEqual(client.get(late_path, headers=headers).json()["status"], "FAILED")
+            body, signed = signed_webhook(self.payment_event(late, f"{PEY_QR_ID}-1", "TX_LATE_2"), "evt_late_2")
+            self.assertEqual(client.post("/api/webhooks/pey", content=body, headers=signed).status_code, 200)
+            self.assertEqual(client.get(late_path, headers=headers).json()["status"], "COMPLETED")
+            self.assertEqual(client.get("/api/transactions", headers=headers).json()["total_codi"], 300.50)
+
+    def test_codi_request_id_makes_retries_reuse_the_same_qr(self):
+        headers = self.session_headers("alfa", hosted=True)
+        with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
+            self.activate_alfa(client, headers)
+            request = {"amount": 150.25, "concept": "Pedido 42", "request_id": "1f0c6f7a-2b8d-4c51-9a33-3c1f5d7e9b20"}
+            first = client.post("/api/charges", headers=headers, json=request)
+            self.assertEqual(first.status_code, 201, first.text)
+            retry = client.post("/api/charges", headers=headers, json=request)
+            self.assertEqual(retry.status_code, 200, retry.text)
+            self.assertEqual(retry.json()["id"], first.json()["id"])
+            self.assertEqual(self.qr_requests, {PEY_QR_ID: 1})
+            changed = client.post("/api/charges", headers=headers, json={**request, "amount": 99})
+            self.assertEqual(changed.status_code, 409, changed.text)
+
+    def test_merchant_can_cancel_a_pending_qr_but_not_someone_elses_or_a_cash_sale(self):
+        alfa = self.session_headers("alfa")
+        beta = self.session_headers("beta")
+        with TestClient(self.mock_app(mock_delay=60), base_url=LOCAL_ORIGIN) as client:
+            charge = self.create_charge(client, headers=alfa)
+            cancel_path = f"/api/charges/{charge['id']}/cancel"
+            self.assertEqual(client.post(cancel_path, headers=beta, json={}).status_code, 404)
+            cancelled = client.post(cancel_path, headers=alfa, json={})
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            self.assertEqual(cancelled.json()["status"], "FAILED")
+            again = client.post(cancel_path, headers=alfa, json={})
+            self.assertEqual(again.json()["status"], "FAILED")
+
+            cash = client.post("/api/cash-sales", headers=alfa, json={
+                "amount": 20, "request_id": "8a1d2c3e-4f50-4a6b-9c7d-8e9f0a1b2c3d",
+            }).json()
+            self.assertEqual(client.post(f"/api/charges/{cash['id']}/cancel", headers=alfa, json={}).status_code, 409)
+            daily = client.get("/api/transactions", headers=alfa).json()
+            self.assertEqual(daily["total_ventas"], 20)
+            self.assertEqual(daily["total_simulado"], 0)
+
+    def test_bank_account_errors_from_pey_are_stored_and_can_be_retried(self):
+        headers = self.session_headers("alfa", hosted=True)
+        with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
+            self.register_bank_account(client, headers=headers, holder_name="Tienda Alfa", clabe=ALFA_CLABE)
+            for status in ("PROCESSING", "ERROR"):
+                event = {"type": "bank.account.updated", "bankAccountId": ALFA_BANK_ID, "codiStatus": status}
+                body, signed = signed_webhook(event, f"evt_bank_{status}")
+                response = client.post("/api/webhooks/pey", content=body, headers=signed)
+                self.assertEqual(response.status_code, 200, response.text)
+            account = client.get("/api/bank-account", headers=headers).json()["account"]
+            self.assertEqual(account["status"], "ERROR")
+            self.assertIs(account["can_retry"], True)
+            retried = self.register_bank_account(client, headers=headers, holder_name="Tienda Alfa", clabe=ALFA_CLABE)
+            self.assertEqual(retried["status"], "PENDING")
+
+    def test_register_page_sends_protective_headers(self):
+        with TestClient(self.mock_app(public_base_url=HOSTED_ORIGIN), base_url=HOSTED_ORIGIN) as client:
+            page = client.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn("frame-ancestors 'none'", page.headers["Content-Security-Policy"])
+            self.assertEqual(page.headers["X-Frame-Options"], "DENY")
+            self.assertIn("max-age=", page.headers["Strict-Transport-Security"])
+            self.assertEqual(client.get("/static/app.js").headers["Cache-Control"], "no-cache")
+
+    def test_sales_are_rate_limited_per_merchant(self):
+        alfa = self.session_headers("alfa")
+        with TestClient(self.mock_app(), base_url=LOCAL_ORIGIN) as client:
+            statuses = [
+                client.post("/api/cash-sales", headers=alfa, json={"amount": 1, "request_id": str(uuid4())}).status_code
+                for _ in range(61)
+            ]
+            self.assertEqual(statuses[:60], [201] * 60)
+            self.assertEqual(statuses[60], 429)
+            beta = client.post("/api/cash-sales", headers=self.session_headers("beta"),
+                               json={"amount": 1, "request_id": str(uuid4())})
+            self.assertEqual(beta.status_code, 201)

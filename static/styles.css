@@ -376,7 +376,7 @@ button:disabled { cursor: default; }
 .transaction-main span:first-child { overflow-wrap: anywhere; }
 .transaction-result { text-align: end; }
 .transaction-name, .transaction-money { font-weight: 680; font-size: .94rem; }
-.transaction-time, .transaction-status { font-size: .78rem; color: var(--muted); line-height: 1.2; }
+.transaction-time, .transaction-status { font-size: .875rem; color: var(--muted); line-height: 1.2; }
 .transaction-status[data-status="COMPLETED"] { color: #35622e; }
 .transaction-status[data-status="FAILED"] { color: #8e2524; }
 
@@ -405,7 +405,7 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
   border: 1px solid var(--outline);
   border-radius: 12px;
 }
-.payment-visual img { display: block; width: min(210px, 46vw, 30vh); height: auto; aspect-ratio: 1; image-rendering: pixelated; }
+.payment-visual img { display: block; width: min(260px, 64vw, 40vh); height: auto; aspect-ratio: 1; image-rendering: pixelated; }
 .dialog-body h2 { margin-block-start: 6px; font-size: 1.5rem; line-height: 1.2; letter-spacing: -.04em; }
 .payment-amount { margin-block: 3px 5px; font-size: clamp(1.75rem, 8vw, 2.55rem); font-weight: 780; letter-spacing: -.045em; }
 .payment-description, .payment-reference { color: var(--muted); font-size: .9rem; }
@@ -482,3 +482,11 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
 }
+
+/* Auditoría 2026-11: cuenta regresiva del QR, compartir cobro y enviar corte. */
+.payment-countdown { margin-block-start: 4px; color: var(--muted); font-size: .9rem; font-variant-numeric: tabular-nums; }
+.payment-countdown[data-urgent] { color: #8e2524; font-weight: 700; }
+.payment-share { display: grid; justify-items: center; width: 100%; gap: 4px; }
+.payment-share .text-button { margin-block-start: 2px; }
+#cancel-payment { margin-block-start: 8px; color: #8e2524; }
+.activity-actions { display: flex; gap: 4px; }

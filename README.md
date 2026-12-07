@@ -4,11 +4,13 @@ Caja web para celular con registro de efectivo, cobros CoDi y un perfil por come
 
 ## Entrar y probar un cobro
 
-1. Abre el mostrador en el navegador. En **Crear cuenta**, escribe tu nombre, tu Gmail y una contraseña nueva para PuntoCero.
+1. Abre el mostrador en el navegador. En **Crear cuenta**, escribe tu nombre, tu correo y una contraseña nueva para PuntoCero. Para limitar el registro a ciertos dominios, configura `ALLOWED_EMAIL_DOMAINS` (por ejemplo `gmail.com,miempresa.mx`); vacío acepta cualquier correo.
 2. Confirma el correo en el mismo navegador donde te registraste. Si el correo se solicita desde localhost, abre también el enlace en la misma computadora. En una instalación nueva, configura primero el remitente SMTP y la URL de confirmación que se describen abajo.
 3. Inicia sesión, escribe un monto y toca **Efectivo** para registrar una venta ya cobrada en mano. Para probar CoDi con `MOCK_PAYMENT=true`, toca **Cobrar con QR**. La confirmación de demo aparece por separado en **Corte** y no mueve dinero.
 4. En **Activar cobros** consulta el estado de la cuenta vinculada. Usa datos ficticios si estás probando el alta en modo demo.
 5. Pulsa **Cerrar sesión**. El corte se vuelve a cargar desde Supabase la próxima vez que entres. Otra cuenta tiene su propio corte.
+
+Mientras un QR está pendiente, la caja muestra cuánto falta para que venza, permite **Enviar cobro por WhatsApp** y **Cancelar este cobro** si el cliente decide pagar de otra forma. Si cierras el detalle y el pago llega, la confirmación se vuelve a abrir sola, el celular vibra y se anuncia en voz. Un pago autorizado al final de la vigencia del QR se sigue esperando dos minutos antes de marcar el cobro como no completado, y si Pey lo notifica aún después, el cobro pasa a pagado igual. En **Corte**, **Enviar corte** comparte el resumen del día.
 
 La voz depende de la síntesis disponible en el navegador. Si el servidor queda desconectado, es necesario recuperar la conexión para consultar o confirmar cobros. Los cobros de la versión anterior guardados en SQLite no se asignan a ningún usuario nuevo.
 
@@ -20,6 +22,7 @@ La voz depende de la síntesis disponible en el navegador. Si el servidor queda 
 | transactions | Propietario, importe en centavos, concepto, referencia, estado, fechas, QR y ahorro. | RLS deja leer al dueño las columnas del historial. El backend crea y actualiza cobros. |
 | bank_accounts | Estado de activación, nombre del titular, últimos cuatro dígitos de la CLABE, fecha de consentimiento e ID de cuenta en Pey. | Solo el backend tiene acceso. El vendedor ve su estado en la caja. |
 | pey_payments | Datos mínimos de conciliación y claves únicas para deduplicar avisos de Pey. | Solo el backend tiene acceso. |
+| pey_webhook_rejections | Avisos firmados de Pey que no coincidieron con un cobro (monto o cuenta distintos): QR, transacción, monto y motivo. | Solo el backend inserta y lee. Revísala para conciliar a mano; el servidor registra un error en el log cada vez que agrega una fila. |
 
 La condición de propiedad es auth.uid() = user_id en transacciones y auth.uid() = id en perfiles. Anon no tiene acceso a las tablas. El backend valida la sesión y aplica el filtro de propietario también a cada consulta, imagen de QR privado y stream SSE. El enlace para el cliente usa otro identificador aleatorio y solo presenta el monto y el QR. La contraseña del usuario la maneja Supabase Auth. Las cookies de sesión son HttpOnly.
 
@@ -30,7 +33,8 @@ Aplica las migraciones antes de arrancar esta versión del servidor. Si la migra
 1. Abre el proyecto en Supabase y elige **SQL Editor** en la barra lateral.
 2. En una base nueva, pulsa **New query**, pega el contenido de la [migración inicial](supabase/migrations/20261119223456_initial_puntocero_auth_storage.sql) y pulsa **Run**. Esta migración crea las tablas originales, el rol del servidor y el disparador de perfiles.
 3. En otra consulta pega el contenido de la [migración de la caja y cuentas CoDi](supabase/migrations/20261121162846_mobile_checkout_codi_accounts.sql) y pulsa **Run**. Conserva el historial previo y añade las cuentas vinculadas y el método de pago de cada venta.
-4. En **Table Editor**, comprueba que `profiles`, `transactions`, `bank_accounts` y `pey_payments` tienen RLS. Ejecuta [check_rls.sql](supabase/check_rls.sql) en otra consulta. El script revierte sus datos ficticios.
+4. En otra consulta pega la [migración de avisos sin conciliar](supabase/migrations/20261127120000_pey_webhook_rejections.sql) y pulsa **Run**. Aplícala **antes** de desplegar esta versión: `/salud` la comprueba, así que un despliegue sin ella no reemplaza a la versión que ya está en servicio.
+5. En **Table Editor**, comprueba que `profiles`, `transactions`, `bank_accounts`, `pey_payments` y `pey_webhook_rejections` tienen RLS. Ejecuta [check_rls.sql](supabase/check_rls.sql) en otra consulta. El script revierte sus datos ficticios.
 
 ## Configurar Auth y la conexión
 

@@ -24,13 +24,14 @@ ROTATED = {"access_token": "mock.rotated.jwt", "refresh_token": "mock-rotated-re
 
 
 class BrowserAuthTests(unittest.TestCase):
-    def app(self, upstream_handler, origin=ORIGIN):
+    def app(self, upstream_handler, origin=ORIGIN, domains=()):
         def upstream(request):
             self.assertEqual(request.url.host, "provider.example")
             self.assertEqual(request.headers["apikey"], PUBLISHABLE)
             return upstream_handler(request)
 
-        auth = BrowserAuth(AuthSettings(SUPABASE_URL, PUBLISHABLE, origin), transport=httpx.MockTransport(upstream))
+        settings = AuthSettings(SUPABASE_URL, PUBLISHABLE, origin, allowed_email_domains=domains)
+        auth = BrowserAuth(settings, transport=httpx.MockTransport(upstream))
         app = FastAPI()
         app.include_router(auth.router)
 
@@ -140,10 +141,48 @@ class BrowserAuthTests(unittest.TestCase):
             rejected = client.post("/api/auth/signup", json=SIGNUP, headers={"Origin": "https://otro.example"})
             self.assertEqual(rejected.status_code, 403)
             self.assertEqual(client.post("/api/auth/logout", content="{}").status_code, 415)
-            self.assertEqual(client.post("/api/auth/signup", json={**SIGNUP, "email": "tienda@example.com"}).status_code, 400)
             short_password = client.post("/api/auth/signup", json={**SIGNUP, "password": "secreto"})
             self.assertEqual(short_password.status_code, 422)
             self.assertNotIn("secreto", short_password.text)
+
+    def test_any_email_domain_signs_up_unless_the_operator_restricts_domains(self):
+        signups = []
+
+        def upstream(request):
+            signups.append(json.loads(request.content)["email"])
+            return httpx.Response(200, json={"id": UPSTREAM_USER["id"]})
+
+        _, client = self.app(upstream)
+        with client:
+            created = client.post("/api/auth/signup", json={**SIGNUP, "email": "Tienda@Hotmail.com"})
+            self.assertEqual(created.status_code, 201, created.text)
+            self.assertIs(created.json()["confirmation_required"], True)
+        self.assertEqual(signups, ["tienda@hotmail.com"])
+
+        def forbidden_upstream(_request):
+            self.fail("Un dominio no habilitado no debe llegar al proveedor.")
+
+        _, restricted = self.app(forbidden_upstream, domains=("gmail.com",))
+        with restricted:
+            rejected = restricted.post("/api/auth/signup", json={**SIGNUP, "email": "tienda@example.com"})
+            self.assertEqual(rejected.status_code, 400)
+
+    def test_login_attempts_are_limited_per_email_before_reaching_supabase(self):
+        attempts = []
+
+        def upstream(request):
+            attempts.append(json.loads(request.content)["email"])
+            return httpx.Response(400, json={"error_code": "invalid_credentials"})
+
+        _, client = self.app(upstream)
+        with client:
+            for _ in range(10):
+                self.assertEqual(client.post("/api/auth/login", json=CREDENTIALS).status_code, 401)
+            blocked = client.post("/api/auth/login", json=CREDENTIALS)
+            self.assertEqual(blocked.status_code, 429)
+            other = client.post("/api/auth/login", json={**CREDENTIALS, "email": "otro@gmail.com"})
+            self.assertEqual(other.status_code, 401)
+        self.assertEqual(len(attempts), 11)
 
     def test_invalid_access_token_cannot_authenticate_without_a_valid_refresh(self):
         def upstream(request):

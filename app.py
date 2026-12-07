@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from html import escape
 import logging
 import os
 from contextlib import asynccontextmanager, nullcontext
@@ -28,12 +29,14 @@ from qrcode.image.svg import SvgPathFillImage
 from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from standardwebhooks.webhooks import Webhook, WebhookVerificationError
 
 from auth import AuthSettings, AuthUser, BrowserAuth
 from private_mcp import MCPAccess, PrivateMCP
+from ratelimit import RateLimiter
 
 
 ROOT = Path(__file__).resolve().parent
@@ -44,6 +47,13 @@ PEY_ROOT = "https://api.pey.mx"
 PEY_URL = f"{PEY_ROOT}/codi/qr"
 PEY_BANK_URL = f"{PEY_ROOT}/bank-account"
 QR_DURATION = 600
+# Un pago autorizado en los últimos segundos del QR puede notificarse después de su vencimiento.
+PAYMENT_GRACE = 120
+STALE_REGISTRATION = 60 * 60
+PUBLIC_LINK_TTL = 24 * 60 * 60
+STREAM_INTERVAL = 1.5
+STREAM_MAX_SECONDS = 300
+MAX_STREAMS_PER_USER = 4
 COMMISSION_RATE = Decimal("0.0406")
 NO_STORE = {"Cache-Control": "no-store"}
 PENDING, COMPLETED, FAILED = "PENDING", "COMPLETED", "FAILED"
@@ -75,6 +85,7 @@ class Settings:
     pey_platform_enabled: bool = False
     real_owner_id: str = ""
     public_base_url: str = LOCAL_ORIGIN
+    allowed_email_domains: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -88,6 +99,9 @@ class Settings:
             pey_platform_enabled=environment_flag("PEY_PLATFORM_ENABLED", False),
             real_owner_id=os.getenv("PUNTOCERO_REAL_OWNER_ID", "").strip(),
             public_base_url=(os.getenv("PUBLIC_BASE_URL") or LOCAL_ORIGIN).strip(),
+            allowed_email_domains=tuple(
+                domain.strip().lower() for domain in os.getenv("ALLOWED_EMAIL_DOMAINS", "").split(",") if domain.strip()
+            ),
         )
 
     def validate(self) -> None:
@@ -168,6 +182,21 @@ class PeyPayment(Base):
     paid_at: Mapped[float]
 
 
+class PeyWebhookRejection(Base):
+    """Avisos firmados que no se pudieron conciliar. Conservan la evidencia para revisión manual."""
+
+    __tablename__ = "pey_webhook_rejections"
+
+    webhook_id: Mapped[str] = mapped_column(primary_key=True)
+    event_type: Mapped[str]
+    reason: Mapped[str]
+    codi_qr_id: Mapped[str | None]
+    transaction_id: Mapped[str | None]
+    bank_account_id: Mapped[str | None]
+    amount_cents: Mapped[int | None]
+    received_at: Mapped[float]
+
+
 class ChargeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -180,6 +209,11 @@ class ChargeInput(BaseModel):
         if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             raise ValueError("El monto debe ser numérico.")
         return value
+
+
+class CodiChargeInput(ChargeInput):
+    # Opcional para clientes anteriores; con él, reintentar tras un corte de red no genera otro QR.
+    request_id: UUID | None = None
 
 
 class CashSaleInput(ChargeInput):
@@ -225,7 +259,8 @@ class PeyBankResult(BaseModel):
 class PeyBankEvent(BaseModel):
     type: Literal["bank.account.updated"]
     bankAccountId: PeyBankId
-    codiStatus: Literal["ACTIVE"]
+    # Pey notifica también estados intermedios y errores. Rechazarlos con 400 provocaba reintentos sin fin.
+    codiStatus: Literal["PENDING", "PROCESSING", "ACTIVE", "ERROR"]
     clabe: Clabe | None = None
 
     @field_validator("codiStatus", mode="before")
@@ -268,6 +303,10 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
     if charge.payment_method == CODI:
         payment_path = request.url_for("payment_page", public_token=charge.public_token).path
         payment_url = settings.public_base_url.rstrip("/") + payment_path
+    qr_expired = (
+        charge.status == PENDING and not charge.is_mock
+        and charge.expires_at is not None and charge.expires_at <= time()
+    )
     return {
         "id": charge.id,
         "amount": charge.amount_cents / 100,
@@ -278,6 +317,8 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
         "payment_method": charge.payment_method,
         "is_mock": charge.is_mock,
         "qr_data": charge.qr_data,
+        # El QR ya no se puede escanear, pero se sigue esperando un aviso de pago tardío.
+        "qr_expired": qr_expired,
         "payment_url": payment_url,
         "created_at": to_iso(charge.created_at),
         "completed_at": to_iso(charge.completed_at),
@@ -289,6 +330,21 @@ def read_bank_account(session: Session, user_id: UUID, is_mock: bool) -> BankAcc
     return session.get(BankAccount, (user_id, is_mock))
 
 
+def stale_registration_cutoff() -> float:
+    return time() - STALE_REGISTRATION
+
+
+def can_retry_registration(account: BankAccount) -> bool:
+    # Antes una cuenta en ERROR con identificador de Pey, o atorada en REGISTERING por un timeout,
+    # no tenía salida: el comercio quedaba sin poder cobrar con QR para siempre.
+    if account.status == BANK_ERROR:
+        return True
+    return (
+        account.status == REGISTERING and account.pey_bank_account_id is None
+        and account.updated_at <= stale_registration_cutoff()
+    )
+
+
 def bank_account_state(account: BankAccount | None) -> dict | None:
     if account is None:
         return None
@@ -297,7 +353,7 @@ def bank_account_state(account: BankAccount | None) -> dict | None:
         "clabe_last4": account.clabe_last4,
         "status": account.status,
         "is_mock": account.is_mock,
-        "can_retry": account.status == BANK_ERROR and account.pey_bank_account_id is None,
+        "can_retry": can_retry_registration(account),
         "consented_at": to_iso(account.consented_at),
         "updated_at": to_iso(account.updated_at),
     }
@@ -351,13 +407,18 @@ def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, 
         "status": ACTIVE if is_mock else REGISTERING,
         "consented_at": now,
         "updated_at": now,
+        "pey_bank_account_id": None,
     }
     statement = insert_for(engine)(BankAccount).values(user_id=user_id, is_mock=is_mock, **values)
+    retryable = (BankAccount.status == BANK_ERROR) | (
+        (BankAccount.status == REGISTERING) & BankAccount.pey_bank_account_id.is_(None)
+        & (BankAccount.updated_at <= stale_registration_cutoff())
+    )
     with Session(engine, expire_on_commit=False) as session, session.begin():
         account = session.scalar(statement.on_conflict_do_update(
             index_elements=[BankAccount.user_id, BankAccount.is_mock],
             set_=values,
-            where=(BankAccount.status == BANK_ERROR) & BankAccount.pey_bank_account_id.is_(None),
+            where=retryable,
         ).returning(BankAccount))
         if account is None:
             raise HTTPException(409, "Ya hay una cuenta registrada o en proceso para este comercio.")
@@ -380,7 +441,9 @@ def update_bank_registration(engine, account: BankAccount, status: str, bank_id:
         return saved
 
 
-def activate_bank_account(engine, event: PeyBankEvent) -> None:
+def apply_bank_event(engine, event: PeyBankEvent) -> None:
+    if event.codiStatus in {"PENDING", "PROCESSING"}:
+        return  # La cuenta ya se muestra como pendiente; no hay transición que guardar.
     with Session(engine) as session, session.begin():
         account = session.scalar(select(BankAccount).where(
             BankAccount.pey_bank_account_id == event.bankAccountId,
@@ -394,8 +457,8 @@ def activate_bank_account(engine, event: PeyBankEvent) -> None:
         session.execute(update(BankAccount).where(
             BankAccount.pey_bank_account_id == event.bankAccountId,
             BankAccount.is_mock.is_(False),
-            BankAccount.status != ACTIVE,
-        ).values(status=ACTIVE, updated_at=time()))
+            BankAccount.status != event.codiStatus,
+        ).values(status=event.codiStatus, updated_at=time()))
 
 
 def find_charge(session: Session, charge_id: str, user_id: UUID) -> Charge:
@@ -406,8 +469,11 @@ def find_charge(session: Session, charge_id: str, user_id: UUID) -> Charge:
 
 
 def settle_due_charges(session: Session, is_mock: bool, *, user_id: UUID | None = None, charge_id: str | None = None) -> None:
+    # Un cobro real vence PAYMENT_GRACE segundos después que su QR, para que un pago hecho al final
+    # no se muestre como "No completado" y el vendedor no pida un segundo pago.
     deadline = Charge.mock_due_at if is_mock else Charge.expires_at
-    conditions = [Charge.is_mock == is_mock, Charge.status == PENDING, deadline <= time()]
+    cutoff = time() if is_mock else time() - PAYMENT_GRACE
+    conditions = [Charge.is_mock == is_mock, Charge.status == PENDING, deadline <= cutoff]
     if user_id is not None:
         conditions.append(Charge.user_id == user_id)
     if charge_id is not None:
@@ -465,6 +531,22 @@ def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str, legacy_own
             LOGGER.warning("Un QR de PuntoCero recibió más de un pago. Revisa la tabla pey_payments para conciliar.")
 
 
+def record_webhook_rejection(engine, webhook_id: str, event: PeyPaymentEvent | PeyBankEvent, reason: str) -> None:
+    payment = event if isinstance(event, PeyPaymentEvent) else None
+    statement = insert_for(engine)(PeyWebhookRejection).values(
+        webhook_id=webhook_id,
+        event_type=event.type,
+        reason=reason[:200],
+        codi_qr_id=payment.codiQrId if payment else None,
+        transaction_id=payment.transactionId if payment else None,
+        bank_account_id=event.bankAccountId,
+        amount_cents=int(payment.amount * 100) if payment else None,
+        received_at=time(),
+    ).on_conflict_do_nothing()
+    with Session(engine) as session, session.begin():
+        session.execute(statement)
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -475,8 +557,13 @@ def create_app(
     settings.validate()
     if settings.database_url:
         engine = create_engine(
-            settings.database_url, pool_pre_ping=True, pool_size=5, max_overflow=3, hide_parameters=True,
-            connect_args={"sslmode": "verify-full", "sslrootcert": str(ROOT / "supabase-ca.crt"), "connect_timeout": 5},
+            settings.database_url, pool_pre_ping=True, pool_size=5, max_overflow=3, pool_timeout=5,
+            hide_parameters=True,
+            connect_args={
+                "sslmode": "verify-full", "sslrootcert": str(ROOT / "supabase-ca.crt"), "connect_timeout": 5,
+                # Una consulta atorada no debe retener una de las pocas conexiones del pool.
+                "options": "-c statement_timeout=8000",
+            },
         )
     else:
         engine = create_engine(URL.create("sqlite", database=str(settings.database_path)), hide_parameters=True)
@@ -485,9 +572,22 @@ def create_app(
         supabase_url=settings.supabase_url,
         supabase_publishable_key=settings.supabase_publishable_key,
         public_base_url=settings.public_base_url,
+        allowed_email_domains=settings.allowed_email_domains,
     ), transport=auth_transport)
     legacy_owner = UUID(settings.real_owner_id) if settings.real_owner_id else None
     codi_mode = "DEMO" if settings.mock_payment else ("REAL" if settings.pey_platform_enabled else "DISABLED")
+    public_https = settings.public_base_url.startswith("https://")
+    if settings.mock_payment and public_https:
+        LOGGER.warning(
+            "PuntoCero corre en modo demostración en un origen público (MOCK_PAYMENT=true). "
+            "Los QR se confirman solos y no mueven dinero. Configura MOCK_PAYMENT=false para cobros reales."
+        )
+    sale_limiter = RateLimiter(limit=60, window_seconds=60)
+    stream_counts: dict[UUID, int] = {}
+
+    def check_sale_rate(user_id: UUID) -> None:
+        if not sale_limiter.allow(str(user_id)):
+            raise HTTPException(429, "Registraste demasiadas ventas en un minuto. Espera un momento.")
 
     def check_pos_post(request: Request) -> None:
         browser_auth.check_post(request)
@@ -563,16 +663,39 @@ def create_app(
         return JSONResponse(status_code=422, content={"detail": details})
 
     @_app.exception_handler(OperationalError)
-    async def database_unavailable(_request: Request, _error: OperationalError):
+    @_app.exception_handler(PoolTimeoutError)
+    async def database_unavailable(_request: Request, _error: SQLAlchemyError):
+        # PoolTimeoutError no es OperationalError: sin este manejador un pool saturado respondía 500.
         LOGGER.warning("No se pudo consultar la base de datos de PuntoCero.")
         return JSONResponse(status_code=503, content={"detail": "La base de datos no está disponible. Intenta de nuevo."})
 
+    @_app.exception_handler(DataError)
+    async def database_rejected_value(_request: Request, _error: DataError):
+        # En Postgres la secuencia de referencias falla con DataError al llegar a su máximo.
+        LOGGER.error("La base de datos rechazó un valor de PuntoCero. Revisa la secuencia de referencias.")
+        return JSONResponse(status_code=503, content={"detail": "No pudimos registrar el cobro. Contacta a soporte."})
+
     @_app.middleware("http")
-    async def prevent_caching(request: Request, call_next):
+    async def security_headers(request: Request, call_next):
         response = await call_next(request)
-        if request.url.path in {"/", "/salud"} or request.url.path.startswith(("/api/", "/auth/", "/pago/")):
+        path = request.url.path
+        if path in {"/", "/salud"} or path.startswith(("/api/", "/auth/", "/pago/")):
             response.headers["Cache-Control"] = "no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
+        elif path.startswith("/static/"):
+            # Revalida en cada carga para que un deploy no mezcle el HTML nuevo con un app.js viejo.
+            response.headers["Cache-Control"] = "no-cache"
+        headers = response.headers
+        headers["X-Content-Type-Options"] = "nosniff"
+        headers.setdefault("Referrer-Policy", "same-origin")
+        headers.setdefault("X-Frame-Options", "DENY")
+        headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+        if path == "/":
+            headers.setdefault("Content-Security-Policy", (
+                "default-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; "
+                "frame-ancestors 'none'; form-action 'self'"
+            ))
+        if public_https:
+            headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         return response
 
     @_app.get("/")
@@ -584,6 +707,8 @@ def create_app(
         with Session(engine) as session:
             session.execute(select(Charge.payment_method, Charge.request_id, Charge.pey_bank_account_id).limit(1))
             session.execute(select(BankAccount.user_id).limit(1))
+            # Falla si falta la migración 20261127120000: el despliegue no debe sustituir a la versión anterior.
+            session.execute(select(PeyWebhookRejection.webhook_id).limit(1))
         return {"status": "ok"}
 
     @_app.get("/service-worker.js")
@@ -617,12 +742,14 @@ def create_app(
             )
         except httpx.RequestError:
             raise HTTPException(503, "No pudimos confirmar el alta con Pey. Contacta a soporte antes de reintentar.") from None
-        if result.status_code in {400, 401, 403, 429}:
+        if result.status_code in {400, 401, 403, 409, 429}:
             # These responses explicitly reject the request. For uncertainty (timeouts, 5xx,
             # malformed success) leave REGISTERING to prevent duplicate provider registrations.
             await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, None)
             if result.status_code == 400:
                 raise HTTPException(422, "Pey rechazó el registro. Revisa el nombre y la CLABE.")
+            if result.status_code == 409:
+                raise HTTPException(409, "Pey indica que esta CLABE ya está registrada. Contacta a soporte para vincularla.")
             if result.status_code == 429:
                 raise HTTPException(429, "Pey está recibiendo demasiadas solicitudes. Intenta más tarde.")
             raise HTTPException(503, "Pey no autorizó el alta. Contacta a soporte.")
@@ -633,7 +760,13 @@ def create_app(
                 raise ValueError("Cuenta bancaria no coincide.")
         except (httpx.HTTPError, ValueError):
             raise HTTPException(503, "No pudimos confirmar el alta con Pey. Contacta a soporte antes de reintentar.") from None
-        saved = await run_in_threadpool(update_bank_registration, engine, account, registered.codiStatus, registered.id)
+        try:
+            saved = await run_in_threadpool(update_bank_registration, engine, account, registered.codiStatus, registered.id)
+        except IntegrityError:
+            # Pey devolvió un identificador que ya pertenece a otro comercio de PuntoCero.
+            LOGGER.error("Pey devolvió un id de cuenta bancaria ya vinculado a otro comercio.")
+            await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, None)
+            raise HTTPException(409, "Esta cuenta ya está vinculada a otro comercio. Contacta a soporte.") from None
         return {"account": bank_account_state(saved)}
 
     @_app.post("/api/bank-account/refresh")
@@ -663,7 +796,8 @@ def create_app(
 
     def refresh_charge(session: Session, charge: Charge) -> Charge:
         deadline = charge.mock_due_at if charge.is_mock else charge.expires_at
-        if charge.status == PENDING and deadline is not None and deadline <= time():
+        grace = 0 if charge.is_mock else PAYMENT_GRACE
+        if charge.status == PENDING and deadline is not None and deadline + grace <= time():
             settle_due_charges(session, charge.is_mock, charge_id=charge.id)
         return charge
 
@@ -672,41 +806,74 @@ def create_app(
             charge = refresh_charge(session, find_charge(session, charge_id, user_id))
             return payment_state(charge, request, settings)
 
-    def get_public_charge(public_token: str) -> tuple[int, str, str | None, bool]:
+    def get_public_charge(public_token: str) -> dict:
         with Session(engine) as session:
             charge = session.scalar(select(Charge).where(Charge.public_token == public_token, Charge.payment_method == CODI))
             if charge is None:
                 raise HTTPException(404, "No encontramos ese enlace de cobro.")
             charge = refresh_charge(session, charge)
-            return charge.amount_cents, charge.status, charge.qr_data, charge.is_mock
+            closed_at = charge.completed_at or charge.expires_at or charge.created_at
+            if charge.status != PENDING and closed_at + PUBLIC_LINK_TTL <= time():
+                # Un enlace reenviado no debe revelar monto y estado indefinidamente.
+                raise HTTPException(404, "Este enlace de cobro ya no está disponible.")
+            return {
+                "amount_cents": charge.amount_cents,
+                "reference": charge.reference,
+                "status": charge.status,
+                "qr_data": charge.qr_data,
+                "is_mock": charge.is_mock,
+                "qr_expired": (not charge.is_mock and charge.expires_at is not None and charge.expires_at <= time()),
+            }
 
-    def record_charge(payload: ChargeInput, user_id: UUID, is_mock: bool) -> Charge:
+    def find_codi_request(session: Session, payload: CodiChargeInput, user_id: UUID, concept: str) -> Charge | None:
+        if payload.request_id is None:
+            return None
+        charge = session.scalar(select(Charge).where(Charge.user_id == user_id, Charge.request_id == payload.request_id))
+        if charge is not None and (
+            charge.payment_method != CODI or charge.amount_cents != int(payload.amount * 100) or charge.concept != concept
+        ):
+            raise HTTPException(409, "Esta referencia ya se usó para un cobro con otros datos.")
+        return charge
+
+    def record_charge(payload: CodiChargeInput, user_id: UUID, is_mock: bool) -> tuple[Charge, bool]:
         now = time()
-        charge_id = uuid4().hex
+        concept = payload.concept.strip() or "Venta PuntoCero"
         public_token = uuid4().hex
         charge = Charge(
-            id=charge_id,
+            id=uuid4().hex,
             user_id=user_id,
             public_token=public_token,
             amount_cents=int(payload.amount * 100),
-            concept=payload.concept.strip() or "Venta PuntoCero",
+            concept=concept,
             created_at=now,
             is_mock=is_mock,
+            request_id=payload.request_id,
             qr_data=f"PUNTOCERO:DEMO:{public_token}" if is_mock else None,
             mock_due_at=now + settings.mock_delay if is_mock else None,
             expires_at=None if is_mock else now + QR_DURATION,
         )
-        with Session(engine, expire_on_commit=False) as session, session.begin():
-            if not is_mock:
-                account = read_bank_account(session, user_id, False)
-                if not has_active_bank_account(account):
-                    raise HTTPException(409, "Activa tu propia cuenta bancaria antes de generar un QR CoDi real.")
-                charge.pey_bank_account_id = account.pey_bank_account_id
-            session.add(charge)
-            session.flush()
-            if charge.reference > 9_999_999:
-                raise HTTPException(503, "Se agotaron las referencias de cobro.")
-        return charge
+        try:
+            with Session(engine, expire_on_commit=False) as session, session.begin():
+                existing = find_codi_request(session, payload, user_id, concept)
+                if existing is not None:
+                    return existing, False
+                if not is_mock:
+                    account = read_bank_account(session, user_id, False)
+                    if not has_active_bank_account(account):
+                        raise HTTPException(409, "Activa tu propia cuenta bancaria antes de generar un QR CoDi real.")
+                    charge.pey_bank_account_id = account.pey_bank_account_id
+                session.add(charge)
+                session.flush()
+                if charge.reference > 9_999_999:
+                    raise HTTPException(503, "Se agotaron las referencias de cobro.")
+            return charge, True
+        except IntegrityError:
+            # Dos envíos simultáneos con el mismo request_id: gana el primero y el otro lo reutiliza.
+            with Session(engine, expire_on_commit=False) as session:
+                existing = find_codi_request(session, payload, user_id, concept)
+            if existing is None:
+                raise
+            return existing, False
 
     def record_cash(payload: CashSaleInput, user_id: UUID) -> tuple[Charge, bool]:
         amount_cents = int(payload.amount * 100)
@@ -739,7 +906,9 @@ def create_app(
     @_app.post("/api/cash-sales", status_code=201)
     def cash_sale(payload: CashSaleInput, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
         check_pos_post(request)
-        charge, created = record_cash(payload, UUID(str(user.id)))
+        user_id = UUID(str(user.id))
+        check_sale_rate(user_id)
+        charge, created = record_cash(payload, user_id)
         if not created:
             response.status_code = 200
         return payment_state(charge, request, settings)
@@ -752,14 +921,24 @@ def create_app(
             else:
                 stored.pey_qr_id = qr.id
                 stored.qr_data = qr.qrString
+                # El QR de Pey vive QR_DURATION segundos desde que se genera, no desde que se pidió.
+                stored.expires_at = time() + QR_DURATION
             return stored
 
     @_app.post("/api/charges", status_code=201)
-    async def new_charge(payload: ChargeInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+    async def new_charge(payload: CodiChargeInput, request: Request, response: Response,
+                         user: AuthUser = Depends(browser_auth.require_user)):
         check_pos_post(request)
         require_codi_enabled()
+        user_id = UUID(str(user.id))
+        check_sale_rate(user_id)
         is_mock = settings.mock_payment
-        charge = await run_in_threadpool(record_charge, payload, UUID(str(user.id)), is_mock)
+        charge, created = await run_in_threadpool(record_charge, payload, user_id, is_mock)
+        if not created:
+            response.status_code = 200
+            if not charge.is_mock and charge.status == PENDING and charge.pey_qr_id is None:
+                raise HTTPException(409, "Este cobro todavía se está generando. Revisa Corte en unos segundos.")
+            return payment_state(charge, request, settings)
         if not is_mock:
             try:
                 result = await request.app.state.pey.post(
@@ -781,30 +960,64 @@ def create_app(
     def status(charge_id: str, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
         return get_state(charge_id, request, UUID(str(user.id)))
 
+    def cancel(charge_id: str, request: Request, user_id: UUID) -> dict:
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            charge = find_charge(session, charge_id, user_id)
+            if charge.payment_method != CODI:
+                raise HTTPException(409, "Las ventas en efectivo no se cancelan desde aquí.")
+            session.execute(update(Charge).where(
+                Charge.id == charge.id, Charge.user_id == user_id, Charge.status == PENDING,
+            ).values(status=FAILED))
+            session.refresh(charge)
+            return payment_state(charge, request, settings)
+
+    @_app.post("/api/charges/{charge_id}/cancel")
+    def cancel_charge(charge_id: str, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        # Libera la caja cuando el cliente decide pagar de otra forma. Si Pey notifica después un pago
+        # de este QR, el webhook lo registra igual como cobrado: el dinero recibido nunca se pierde.
+        check_pos_post(request)
+        return cancel(charge_id, request, UUID(str(user.id)))
+
     @_app.get("/api/charges/{charge_id}/stream")
     async def stream(charge_id: str, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
         user_id = UUID(str(user.id))
+        if stream_counts.get(user_id, 0) >= MAX_STREAMS_PER_USER:
+            raise HTTPException(429, "Hay demasiadas pantallas esperando cobros. Cierra alguna y reintenta.")
         first = await run_in_threadpool(get_state, charge_id, request, user_id)
 
         async def events():
+            # Se cuenta dentro del generador para que el finally siempre lo descuente.
+            stream_counts[user_id] = stream_counts.get(user_id, 0) + 1
             snapshot = first
-            previous_status = None
-            keepalive_at = time() + 15
-            while not await request.is_disconnected():
-                if snapshot["status"] != previous_status:
-                    data = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
-                    yield f"event: charge\ndata: {data}\n\n"
-                    previous_status = snapshot["status"]
-                if snapshot["status"] != PENDING:
-                    return
-                if time() >= keepalive_at:
-                    yield ": keepalive\n\n"
-                    keepalive_at = time() + 15
-                await asyncio.sleep(0.5)
-                try:
-                    snapshot = await run_in_threadpool(get_state, charge_id, request, user_id)
-                except OperationalError:
-                    return
+            previous = None
+            ping_at = time() + 15
+            # Cerrar periódicamente obliga al navegador a reconectar, y con ello a revalidar la sesión.
+            close_at = time() + STREAM_MAX_SECONDS
+            try:
+                yield "retry: 3000\n\n"
+                while not await request.is_disconnected():
+                    marker = (snapshot["status"], snapshot["qr_expired"])
+                    if marker != previous:
+                        data = json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+                        yield f"event: charge\ndata: {data}\n\n"
+                        previous = marker
+                    if snapshot["status"] != PENDING or time() >= close_at:
+                        return
+                    if time() >= ping_at:
+                        # Un evento con nombre (no un comentario) permite al navegador detectar un stream colgado.
+                        yield "event: ping\ndata: {}\n\n"
+                        ping_at = time() + 15
+                    await asyncio.sleep(STREAM_INTERVAL)
+                    try:
+                        snapshot = await run_in_threadpool(get_state, charge_id, request, user_id)
+                    except SQLAlchemyError:
+                        return
+            finally:
+                remaining = stream_counts.get(user_id, 1) - 1
+                if remaining > 0:
+                    stream_counts[user_id] = remaining
+                else:
+                    stream_counts.pop(user_id, None)
 
         streaming = StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
         for cookie in response.headers.getlist("set-cookie"):
@@ -840,10 +1053,21 @@ def create_app(
         except ValueError:
             raise HTTPException(400, "Datos de webhook inválidos.") from None
 
-        if isinstance(event, PeyBankEvent):
-            await run_in_threadpool(activate_bank_account, engine, event)
-        else:
-            await run_in_threadpool(save_pey_payment, engine, event, request.headers["webhook-id"], legacy_owner)
+        webhook_id = request.headers["webhook-id"]
+        try:
+            if isinstance(event, PeyBankEvent):
+                await run_in_threadpool(apply_bank_event, engine, event)
+            else:
+                await run_in_threadpool(save_pey_payment, engine, event, webhook_id, legacy_owner)
+        except HTTPException as error:
+            if error.status_code != 409:
+                raise  # 503: el QR o la cuenta aún no se guardan; Pey debe reintentar.
+            # Un rechazo definitivo no se arregla reintentando. Responder 409 haría que Pey insistiera
+            # hasta deshabilitar el endpoint y se perderían también los pagos válidos. Se guarda la
+            # evidencia para conciliar a mano y se confirma la recepción.
+            await run_in_threadpool(record_webhook_rejection, engine, webhook_id, event, str(error.detail))
+            LOGGER.error("Aviso de Pey sin conciliar (%s). Revisa la tabla pey_webhook_rejections.", error.detail)
+            return {"status": "rejected"}
         return {"status": "ok"}
 
     @_app.get("/api/transactions")
@@ -859,8 +1083,8 @@ def create_app(
                 **daily_totals(charges, bounds),
             }
 
-    def render_qr(status: str, qr_data: str | None, response: Response) -> Response:
-        if status != PENDING or not qr_data:
+    def render_qr(status: str, qr_data: str | None, response: Response, qr_expired: bool = False) -> Response:
+        if status != PENDING or not qr_data or qr_expired:
             raise HTTPException(409, "Este cobro ya no tiene un QR disponible.")
 
         image = qrcode.make(qr_data, image_factory=SvgPathFillImage)
@@ -874,31 +1098,51 @@ def create_app(
     @_app.get("/api/charges/{charge_id}/qr")
     def qr_image(charge_id: str, request: Request, response: Response, user: AuthUser = Depends(browser_auth.require_user)):
         snapshot = get_state(charge_id, request, UUID(str(user.id)))
-        return render_qr(snapshot["status"], snapshot["qr_data"], response)
+        return render_qr(snapshot["status"], snapshot["qr_data"], response, snapshot["qr_expired"])
 
     @_app.get("/pago/{public_token}/qr")
     def payment_qr(public_token: str, response: Response):
-        _, status, qr_data, _ = get_public_charge(public_token)
-        return render_qr(status, qr_data, response)
+        charge = get_public_charge(public_token)
+        return render_qr(charge["status"], charge["qr_data"], response, charge["qr_expired"])
 
     @_app.get("/pago/{public_token}", response_class=HTMLResponse)
     def payment_page(public_token: str):
-        amount_cents, status, qr_data, is_mock = get_public_charge(public_token)
-        notice = "Demostración. El QR de prueba no permite pagos bancarios." if is_mock else "Escanea el QR en la sección CoDi de una app bancaria compatible."
-        detail = f'<img src="/pago/{public_token}/qr" alt="Código QR del cobro" width="240" height="240"><p>{notice}</p>'
+        charge = get_public_charge(public_token)
+        token = escape(public_token)
+        status = charge["status"]
+        refresh = ""
         if status == COMPLETED:
-            detail = "<p>El cobro simulado está confirmado.</p>" if is_mock else "<p>El pago está confirmado.</p>"
-        elif status != PENDING or not qr_data:
+            detail = "<p class=ok>El cobro simulado está confirmado.</p>" if charge["is_mock"] else "<p class=ok>✓ El pago está confirmado.</p>"
+        elif status != PENDING or not charge["qr_data"]:
             detail = "<p>Ya no está disponible este QR. Solicita un nuevo cobro al comercio.</p>"
+        elif charge["qr_expired"]:
+            detail = "<p>El QR venció. Si ya autorizaste el pago, espera la confirmación en esta página.</p>"
+            refresh = '<meta http-equiv="refresh" content="10">'
+        else:
+            if charge["is_mock"]:
+                notice = "Demostración. El QR de prueba no permite pagos bancarios."
+            else:
+                notice = ("Escanea el QR en la sección CoDi de tu app bancaria. Si abriste este enlace en tu "
+                          "celular, descarga la imagen y cárgala desde la opción de leer QR de tu banco.")
+            detail = (
+                f'<img src="/pago/{token}/qr" alt="Código QR del cobro" width="240" height="240">'
+                f"<p>{notice}</p>"
+                f'<p><a href="/pago/{token}/qr" download="cobro-{charge["reference"]}.svg">Descargar QR</a></p>'
+                "<p class=muted>Esta página se actualiza sola al confirmarse el pago.</p>"
+            )
+            refresh = '<meta http-equiv="refresh" content="10">'
+        # El concepto es una nota interna del comercio y el enlace se reenvía: sólo se muestra la referencia.
         return HTMLResponse(f"""<!doctype html>
 <html lang="es-MX"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">{refresh}
 <title>Cobro · PuntoCero</title><style>
 body {{ margin: 0; min-height: 100dvh; display: grid; place-items: center; background: #f0f8f3; color: #14382b; font: 1rem system-ui, sans-serif; }}
 main {{ box-sizing: border-box; width: min(100% - 2rem, 420px); padding: 2rem; text-align: center; border-radius: 1.5rem; background: white; }}
 img {{ max-width: 100%; height: auto; }} h1 {{ margin: .5rem 0; }} p {{ overflow-wrap: anywhere; }}
+a {{ color: #14382b; font-weight: 600; }} .muted {{ color: #4b6b5f; font-size: .9rem; }} .ok {{ font-size: 1.25rem; font-weight: 700; }}
 </style></head><body><main><strong>PuntoCero</strong>
-<h1>${amount_cents / 100:,.2f} MXN</h1>{detail}
+<h1>${charge["amount_cents"] / 100:,.2f} MXN</h1>
+<p>Referencia {charge["reference"]}</p>{detail}
 </main></body></html>""", headers={
             "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
             "Referrer-Policy": "no-referrer",

@@ -2,7 +2,7 @@
 <html lang="es-MX">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#122b24">
   <meta name="description" content="Caja de mostrador para registrar ventas en efectivo y cobrar con QR CoDi.">
   <title>PuntoCero · Terminal CoDi</title>
@@ -14,6 +14,7 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body>
+  <p id="live-announcer" class="sr-only" aria-live="assertive" aria-atomic="true"></p>
   <header class="site-header">
     <div class="shell site-header-inner">
       <a class="brand" id="brand-home" href="/">
@@ -36,7 +37,7 @@
         </div>
         <div class="auth-field">
           <label for="auth-email">Correo</label>
-          <input id="auth-email" name="email" type="email" autocomplete="username" placeholder="tu.correo@gmail.com" maxlength="254" required>
+          <input id="auth-email" name="email" type="email" autocomplete="username" placeholder="tu.correo@ejemplo.com" maxlength="254" required>
         </div>
         <div class="auth-field">
           <label for="auth-password">Contraseña de PuntoCero</label>
@@ -77,7 +78,7 @@
             <span>Monto a cobrar</span>
             <span class="currency-label">MXN</span>
           </div>
-          <output id="amount" aria-label="Monto a cobrar" aria-live="polite">$0.00</output>
+          <output id="amount" aria-label="Monto a cobrar">$0.00</output>
           <div class="quick-amounts grid grid-cols-3" aria-label="Sumar al monto">
             <button type="button" data-add="1000">+$10</button>
             <button type="button" data-add="5000">+$50</button>
@@ -101,6 +102,7 @@
         </div>
 
         <p id="charge-error" class="feedback error" role="alert" hidden></p>
+        <button class="text-button" id="discard-cash" type="button" hidden>Descartar esta venta y revisar Corte</button>
         <div class="charge-actions">
           <button class="button button-secondary" id="submit-cash" type="button" disabled>Efectivo</button>
           <button class="button button-primary" id="submit-charge" type="submit" aria-describedby="qr-policy" disabled>QR CoDi</button>
@@ -150,7 +152,10 @@
       <div class="activity">
         <div class="activity-header">
           <h3>Movimientos</h3>
-          <button type="button" class="text-button" id="refresh-sales">Actualizar</button>
+          <div class="activity-actions">
+            <button type="button" class="text-button" id="share-sales" disabled>Enviar corte</button>
+            <button type="button" class="text-button" id="refresh-sales">Actualizar</button>
+          </div>
         </div>
         <p class="activity-message" id="history-status" role="status">Cargando movimientos…</p>
         <ul class="transactions" id="transaction-list" aria-label="Movimientos de hoy" hidden></ul>
@@ -210,9 +215,14 @@
         <span class="waiting-dot" aria-hidden="true"></span>
         <span id="waiting-label">Esperando pago</span>
       </div>
+      <p id="payment-countdown" class="payment-countdown" hidden></p>
       <p id="payment-saving" class="payment-saving" hidden></p>
-      <a class="button button-secondary" id="payment-link" href="/" target="_blank" rel="noopener" hidden>Abrir enlace del QR ↗</a>
+      <div class="payment-share" id="payment-share" hidden>
+        <button class="button button-secondary" id="share-payment" type="button">Enviar cobro por WhatsApp</button>
+        <a class="text-button" id="payment-link" href="/" target="_blank" rel="noopener">Abrir enlace del QR ↗</a>
+      </div>
       <button class="button button-primary" id="finish-payment" type="button" hidden>Nuevo cobro</button>
+      <button class="text-button" id="cancel-payment" type="button" hidden>Cancelar este cobro</button>
     </div>
   </dialog>
 </body>

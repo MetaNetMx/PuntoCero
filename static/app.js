@@ -47,6 +47,10 @@ let submitting = false;
 let currentCharge = null;
 let watcher = null;
 let cashAttempt = null;
+// Conserva el request_id de un QR cuyo envío quedó en duda, para que reintentar recupere el mismo QR.
+let codiAttempt = null;
+let countdownTimer = null;
+let lastDaily = null;
 let codiConfig = null;
 let configUnavailable = false;
 let bankAccount = null;
@@ -84,6 +88,14 @@ function updateChargeButton() {
   cashButton.disabled = !activeUser || submitting || (currentCharge ? !showingCash : !validAmount);
   const locked = !activeUser || submitting || Boolean(currentCharge || cashAttempt);
   for (const control of amountControls) control.disabled = locked;
+  byId("discard-cash").hidden = !cashAttempt || submitting || Boolean(currentCharge);
+}
+
+function announce(message) {
+  const region = byId("live-announcer");
+  region.textContent = "";
+  // Vaciar y volver a escribir garantiza que el lector de pantalla repita un aviso igual al anterior.
+  setTimeout(() => { region.textContent = message; }, 50);
 }
 
 function showChargeError(message = "") {
@@ -140,11 +152,11 @@ function addAmount(cents) {
   renderAmount();
 }
 
-async function getJSON(path, options = {}) {
+async function getJSON(path, { timeout = 10000, ...options } = {}) {
   const version = sessionVersion;
   const response = await fetch(path, {
     cache: "no-store",
-    signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(10000) : undefined,
+    signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeout) : undefined,
     ...options,
   });
   if (!response.ok) {
@@ -159,11 +171,12 @@ async function getJSON(path, options = {}) {
   return response.json();
 }
 
-function postJSON(path, payload) {
+function postJSON(path, payload, { timeout } = {}) {
   return getJSON(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
+    timeout,
   });
 }
 
@@ -207,7 +220,11 @@ function renderQrPolicy() {
 }
 
 function finishMessage(charge) {
-  if (charge.status === "FAILED") return "No se confirmó el pago.";
+  if (charge.status === "FAILED") {
+    return charge.is_mock
+      ? "El cobro de prueba se canceló."
+      : "No se confirmó el pago. Si el cliente sí pagó, el cobro aparecerá como pagado en Corte.";
+  }
   if (charge.payment_method === "CASH") return "La venta quedó registrada en el corte de hoy.";
   if (charge.is_mock) return "El cobro de demostración quedó registrado.";
   return "El pago quedó registrado.";
@@ -223,46 +240,127 @@ function visiblePaymentURL(value) {
   }
 }
 
+function secondsUntil(isoDate) {
+  const deadline = Date.parse(isoDate || "");
+  return Number.isNaN(deadline) ? null : Math.ceil((deadline - Date.now()) / 1000);
+}
+
+function qrIsExpired(charge) {
+  if (charge.qr_expired) return true;
+  const remaining = charge.is_mock ? null : secondsUntil(charge.expires_at);
+  return remaining !== null && remaining <= 0;
+}
+
+function renderCountdown() {
+  const element = byId("payment-countdown");
+  const charge = currentCharge;
+  const remaining = charge && charge.status === "PENDING" && !charge.is_mock ? secondsUntil(charge.expires_at) : null;
+  if (remaining === null || remaining <= 0) {
+    element.hidden = true;
+    element.textContent = "";
+    element.removeAttribute("data-urgent");
+    return;
+  }
+  const minutes = Math.floor(remaining / 60);
+  element.textContent = "El QR vence en " + minutes + ":" + String(remaining % 60).padStart(2, "0");
+  element.toggleAttribute("data-urgent", remaining <= 60);
+  element.hidden = false;
+}
+
+function stopCountdown() {
+  clearInterval(countdownTimer);
+  countdownTimer = null;
+}
+
+function startCountdown() {
+  stopCountdown();
+  if (!currentCharge || currentCharge.status !== "PENDING" || currentCharge.is_mock) return;
+  countdownTimer = setInterval(() => {
+    if (!currentCharge || currentCharge.status !== "PENDING") return stopCountdown();
+    const wasExpired = paymentDialog.dataset.expired === "true";
+    if (qrIsExpired(currentCharge) !== wasExpired) renderPayment(currentCharge);
+    else renderCountdown();
+  }, 1000);
+  renderCountdown();
+}
+
 function renderPayment(charge) {
   const isCash = charge.payment_method === "CASH";
   const isPending = charge.status === "PENDING";
   const isPaid = charge.status === "COMPLETED";
+  const expired = isPending && qrIsExpired(charge);
+  const showQr = isPending && !expired;
   const qrPath = chargePath(charge.id) + "/qr";
   const paymentLink = byId("payment-link");
   const paymentURL = visiblePaymentURL(charge.payment_url);
 
   paymentDialog.dataset.status = charge.status;
+  paymentDialog.dataset.expired = String(expired);
   paymentTitle.textContent = isPaid
-    ? isCash ? "Efectivo registrado" : charge.is_mock ? "QR de prueba registrado" : "Cobro recibido"
+    ? isCash ? "Efectivo registrado" : charge.is_mock ? "QR de prueba registrado" : "¡Cobro recibido!"
     : isPending
-      ? charge.is_mock ? "QR de demostración" : "Escanear QR"
+      ? expired ? "QR vencido" : charge.is_mock ? "QR de demostración" : "Escanear QR"
       : "Cobro no completado";
   byId("payment-amount").textContent = money.format(charge.amount) + " MXN";
   byId("payment-reference").textContent = "Referencia " + charge.reference;
   const description = byId("payment-description");
   if (!isPending) {
     description.textContent = finishMessage(charge);
+  } else if (expired) {
+    description.textContent = "Si el cliente ya autorizó el pago, espera unos segundos: se confirmará aquí.";
   } else if (charge.is_mock) {
     description.textContent = "La simulación se confirma en unos 3 segundos.";
   } else {
     description.textContent = "Escanea desde una app bancaria compatible con CoDi.";
   }
 
-  byId("payment-visual").hidden = !isPending;
-  if (isPending && paymentImage.getAttribute("src") !== qrPath) paymentImage.src = qrPath;
-  if (!isPending) paymentImage.removeAttribute("src");
+  byId("payment-visual").hidden = !showQr;
+  if (showQr && paymentImage.getAttribute("src") !== qrPath) paymentImage.src = qrPath;
+  if (!showQr) paymentImage.removeAttribute("src");
 
   byId("success-mark").hidden = !isPaid;
   byId("payment-pending").hidden = !isPending;
-  if (isPending) byId("waiting-label").textContent = "Esperando pago";
+  if (isPending) byId("waiting-label").textContent = expired ? "Verificando un posible pago" : "Esperando pago";
+  renderCountdown();
 
   const saving = byId("payment-saving");
   saving.hidden = !isPaid || isCash;
   saving.textContent = saving.hidden ? "" : "Ahorro estimado: " + money.format(charge.commission_saved);
 
-  paymentLink.hidden = !isPending || !paymentURL;
+  byId("payment-share").hidden = !showQr || !paymentURL;
   if (paymentURL) paymentLink.href = paymentURL;
   byId("finish-payment").hidden = isPending;
+  byId("cancel-payment").hidden = !isPending || isCash;
+}
+
+function shareText(text, url, title) {
+  if (typeof navigator.share === "function") {
+    navigator.share(url ? { title, text, url } : { title, text }).catch(() => {});
+    return;
+  }
+  const message = url ? text + " " + url : text;
+  window.open("https://wa.me/?text=" + encodeURIComponent(message), "_blank", "noopener");
+}
+
+function sharePayment() {
+  const url = currentCharge && visiblePaymentURL(currentCharge.payment_url);
+  if (!url) return;
+  const text = "Pago de " + money.format(currentCharge.amount) + " con CoDi (ref. " + currentCharge.reference +
+    "). Abre el enlace para ver el QR:";
+  shareText(text, url, "Cobro PuntoCero");
+}
+
+function shareSales() {
+  if (!lastDaily) return;
+  const lines = [
+    "Corte PuntoCero · " + businessDateFormat.format(new Date()),
+    "Ventas cobradas: " + money.format(lastDaily.total_ventas),
+    "Efectivo: " + money.format(lastDaily.total_efectivo),
+    "QR CoDi: " + money.format(lastDaily.total_codi),
+    "Cobros exitosos: " + wholeNumber.format(lastDaily.transacciones_exitosas),
+    "Ahorro estimado en comisiones: " + money.format(lastDaily.total_ahorrado_comisiones),
+  ];
+  shareText(lines.join("\n"), null, "Corte PuntoCero");
 }
 
 function openPayment() {
@@ -316,7 +414,14 @@ function updateCurrentCharge(updatedCharge) {
   updateChargeButton();
   if (finished) {
     stopWatching();
-    if (updatedCharge.status === "COMPLETED") announcePayment(updatedCharge);
+    stopCountdown();
+    if (updatedCharge.status === "COMPLETED") {
+      // El vendedor pudo cerrar el diálogo mientras esperaba: el pago debe verse aunque no esté mirando.
+      if (!paymentDialog.open && document.visibilityState === "visible") paymentDialog.showModal();
+      if (typeof navigator.vibrate === "function") navigator.vibrate([180, 90, 180]);
+      announce("Pago recibido: " + money.format(updatedCharge.amount));
+      announcePayment(updatedCharge);
+    }
     if (paymentDialog.open) paymentTitle.focus();
     refreshSales();
   }
@@ -328,20 +433,29 @@ async function pollCharge(activeWatcher) {
   try {
     const charge = await getJSON(chargePath(activeWatcher.id));
     if (watcher !== activeWatcher) return;
+    activeWatcher.failures = 0;
     updateCurrentCharge(charge);
     if (watcher === activeWatcher) {
-      activeWatcher.timer = setTimeout(() => pollCharge(activeWatcher), 1400);
+      activeWatcher.timer = setTimeout(() => pollCharge(activeWatcher), 2000);
     }
-  } catch {
+  } catch (error) {
     if (watcher !== activeWatcher) return;
-    byId("waiting-label").textContent = "Reconectando…";
-    activeWatcher.timer = setTimeout(() => pollCharge(activeWatcher), 2800);
+    if (error.status === 404 || error.status === 401) {
+      stopWatching();
+      byId("waiting-label").textContent = "No podemos seguir este cobro. Revisa Corte.";
+      return;
+    }
+    activeWatcher.failures = (activeWatcher.failures || 0) + 1;
+    byId("waiting-label").textContent = activeWatcher.failures >= 5
+      ? "Sin conexión. Si el cliente pagó, se verá en Corte al reconectar."
+      : "Reconectando…";
+    activeWatcher.timer = setTimeout(() => pollCharge(activeWatcher), activeWatcher.failures >= 5 ? 6000 : 3000);
   }
 }
 
 function watchCharge(id) {
   stopWatching();
-  const activeWatcher = { id, source: null, timer: null };
+  const activeWatcher = { id, source: null, timer: null, failures: 0 };
   watcher = activeWatcher;
   if (!("EventSource" in window)) {
     pollCharge(activeWatcher);
@@ -358,18 +472,56 @@ function watchCharge(id) {
     byId("waiting-label").textContent = "Reconectando…";
     pollCharge(activeWatcher);
   };
-  activeWatcher.timer = setTimeout(fallBackToPolling, 8000);
+  // El servidor manda un evento cada 15 s. Si pasan 35 s sin noticias, el stream quedó colgado
+  // (por ejemplo, al cambiar de wifi a datos) y se pasa a consultar el estado directamente.
+  const armWatchdog = (milliseconds) => {
+    clearTimeout(activeWatcher.timer);
+    activeWatcher.timer = setTimeout(fallBackToPolling, milliseconds);
+  };
+  armWatchdog(8000);
 
   source.addEventListener("charge", (event) => {
     if (watcher !== activeWatcher || !activeWatcher.source) return;
-    clearTimeout(activeWatcher.timer);
+    armWatchdog(35000);
     try {
       updateCurrentCharge(JSON.parse(event.data));
     } catch {
       fallBackToPolling();
     }
   });
-  source.addEventListener("error", fallBackToPolling);
+  source.addEventListener("ping", () => {
+    if (watcher === activeWatcher && activeWatcher.source) armWatchdog(35000);
+  });
+  source.addEventListener("error", () => {
+    // Mientras reconecta solo (el servidor cierra el stream cada 5 min), lo cubre el watchdog.
+    if (source.readyState === EventSource.CLOSED) fallBackToPolling();
+  });
+}
+
+async function checkChargeNow() {
+  if (!activeUser || !currentCharge || currentCharge.status !== "PENDING") return;
+  try {
+    updateCurrentCharge(await getJSON(chargePath(currentCharge.id)));
+  } catch {
+    // El watcher sigue intentando por su cuenta.
+  }
+}
+
+async function cancelCharge() {
+  if (!activeUser || !currentCharge || currentCharge.status !== "PENDING" || submitting) return;
+  const message = currentCharge.is_mock
+    ? "¿Cancelar este cobro de prueba?"
+    : "¿Cancelar este cobro? Si el cliente ya pagó, el pago se registrará igual en Corte.";
+  if (!window.confirm(message)) return;
+  const cancelButton = byId("cancel-payment");
+  cancelButton.disabled = true;
+  try {
+    updateCurrentCharge(await postJSON(chargePath(currentCharge.id) + "/cancel", {}));
+  } catch {
+    byId("payment-description").textContent = "No se pudo cancelar. Revisa tu conexión e inténtalo otra vez.";
+  } finally {
+    cancelButton.disabled = false;
+  }
 }
 
 function renderTransactions(transactions) {
@@ -429,6 +581,8 @@ async function refreshSales() {
     byId("total-codi").textContent = money.format(daily.total_codi);
     byId("total-saved").textContent = money.format(daily.total_ahorrado_comisiones);
     byId("total-paid").textContent = wholeNumber.format(daily.transacciones_exitosas);
+    lastDaily = daily;
+    byId("share-sales").disabled = false;
     const demo = byId("demo-total");
     demo.hidden = !daily.transacciones_simuladas;
     demo.textContent = demo.hidden ? "" : "QR simulados: " + money.format(daily.total_simulado) +
@@ -467,24 +621,34 @@ async function createSale(method) {
 
   const payload = { amount: cents / 100, concept: byId("concept").value.trim() };
   if (isCash && !cashAttempt) cashAttempt = { ...payload, request_id: cashRequestId() };
+  if (!isCash && (!codiAttempt || codiAttempt.amount !== payload.amount || codiAttempt.concept !== payload.concept)) {
+    // Un monto o concepto distinto es otro cobro; el mismo, tras un corte de red, recupera el QR ya creado.
+    codiAttempt = { ...payload, request_id: cashRequestId() };
+  }
   submitting = true;
   showChargeError();
   updateChargeButton();
 
   const version = sessionVersion;
   try {
+    // Generar el QR incluye una llamada a Pey: en 3G puede tardar más que una consulta normal.
     const charge = isCash
       ? await postJSON("/api/cash-sales", cashAttempt)
-      : await postJSON("/api/charges", payload);
+      : await postJSON("/api/charges", codiAttempt, { timeout: 25000 });
     if (version !== sessionVersion) return;
     cashAttempt = null;
+    codiAttempt = null;
     currentCharge = charge;
     openPayment();
-    if (charge.status === "PENDING") watchCharge(charge.id);
+    if (charge.status === "PENDING") {
+      watchCharge(charge.id);
+      startCountdown();
+    }
     if (charge.status === "COMPLETED") announcePayment(charge);
     refreshSales();
   } catch (error) {
     if (version !== sessionVersion) return;
+    if (!isCash && error.status) codiAttempt = null;
     let message = "No se pudo generar el QR. Revisa tu conexión e inténtalo de nuevo.";
     if (isCash) {
       if ([400, 409, 422].includes(error.status)) {
@@ -498,8 +662,10 @@ async function createSale(method) {
     } else if (error.status === 409) {
       message = "Tu cuenta todavía no está disponible para CoDi. Consulta Activar cobros.";
       readMode();
+    } else if (error.status === 429) {
+      message = "Generaste muchos cobros en poco tiempo. Espera un minuto e inténtalo de nuevo.";
     } else if (!error.status) {
-      message = "Se perdió la conexión. Revisa Movimientos antes de volver a cobrar.";
+      message = "Se perdió la conexión. Toca QR CoDi otra vez: si el QR ya se había creado, recuperarás el mismo.";
     }
     showChargeError(message);
   } finally {
@@ -512,8 +678,10 @@ async function createSale(method) {
 
 function clearCharge() {
   stopWatching();
+  stopCountdown();
   currentCharge = null;
   cashAttempt = null;
+  codiAttempt = null;
   spokenChargeId = null;
   submitting = false;
   amountInput = "";
@@ -717,7 +885,7 @@ function setAuthMode(signup, focus = false) {
   signupMode = signup;
   byId("auth-title").textContent = signup ? "Crea tu cuenta" : "Inicia sesión";
   byId("auth-description").textContent = signup
-    ? "Usa tu correo de Gmail y crea una contraseña de al menos 8 caracteres para PuntoCero."
+    ? "Usa tu correo y crea una contraseña de al menos 8 caracteres para PuntoCero."
     : "Abre tu terminal con tu correo y tu contraseña de PuntoCero.";
   byId("auth-name-field").hidden = !signup;
   authName.disabled = !signup;
@@ -769,6 +937,8 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   byId("total-paid").textContent = "—";
   byId("demo-total").textContent = "";
   byId("demo-total").hidden = true;
+  lastDaily = null;
+  byId("share-sales").disabled = true;
   byId("history-status").textContent = "Cargando movimientos…";
   byId("history-status").hidden = false;
   byId("transaction-list").replaceChildren();
@@ -828,7 +998,7 @@ function authFailure(status, isSignup) {
   if (status === 409) return "Ya hay una cuenta con ese correo. Intenta iniciar sesión.";
   if (status === 429) return "Hay demasiados intentos. Espera un momento y vuelve a intentarlo.";
   if (status === 400 || status === 422) {
-    return isSignup ? "Revisa el nombre, el correo de Gmail y la contraseña." : "Revisa el correo y la contraseña.";
+    return isSignup ? "Revisa el nombre, el correo y la contraseña." : "Revisa el correo y la contraseña.";
   }
   return "No se pudo conectar con PuntoCero. Intenta de nuevo en un momento.";
 }
@@ -859,8 +1029,8 @@ async function submitAuth(event) {
   const password = authPassword.value;
   const isSignup = signupMode;
   const name = authName.value.trim();
-  if (isSignup && (!email.endsWith("@gmail.com") || name.length < 2 || [...password].length < 8)) {
-    setAuthMessage("Ingresa tu nombre, un correo @gmail.com y una contraseña de al menos 8 caracteres.", true);
+  if (isSignup && (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || name.length < 2 || [...password].length < 8)) {
+    setAuthMessage("Ingresa tu nombre, tu correo y una contraseña de al menos 8 caracteres.", true);
     return;
   }
   if (isSignup && new TextEncoder().encode(password).length > 72) {
@@ -880,7 +1050,7 @@ async function submitAuth(event) {
       sessionChannel?.postMessage("changed");
     } else if (isSignup && result.confirmation_required) {
       setAuthMode(false);
-      setAuthMessage("Revisa tu Gmail y abre el enlace de confirmación en este navegador. Después podrás entrar a PuntoCero.");
+      setAuthMessage("Revisa tu correo y abre el enlace de confirmación en este navegador. Después podrás entrar a PuntoCero.");
     } else {
       setAuthMessage("No se pudo iniciar sesión. Intenta de nuevo.", true);
     }
@@ -961,7 +1131,25 @@ paymentDialog.addEventListener("close", () => {
   }
 });
 byId("finish-payment").addEventListener("click", nextCharge);
+byId("cancel-payment").addEventListener("click", cancelCharge);
+byId("share-payment").addEventListener("click", sharePayment);
 byId("refresh-sales").addEventListener("click", refreshSales);
+byId("share-sales").addEventListener("click", shareSales);
+byId("discard-cash").addEventListener("click", () => {
+  if (!cashAttempt || submitting) return;
+  if (!window.confirm("¿Descartar esta venta? Revisa en Corte si ya quedó registrada antes de cobrarla otra vez.")) return;
+  cashAttempt = null;
+  showChargeError();
+  updateChargeButton();
+  selectSection("ventas", true);
+});
+
+document.addEventListener("visibilitychange", () => {
+  // Android congela la pestaña en segundo plano: al volver, el estado puede haber cambiado.
+  if (document.visibilityState !== "visible" || !activeUser) return;
+  checkChargeNow();
+  if (!byId("ventas").hidden) refreshSales();
+});
 
 window.addEventListener("online", () => {
   if (activeUser) {
