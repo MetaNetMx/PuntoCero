@@ -617,3 +617,111 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
   line-height: 1.38;
   text-align: left;
 }
+
+/* M3: Efectivo offline, Cobro por voz ("Manos con Masa"), Girar QR 180° y Guía de bancos */
+.nav-badge-warn {
+  background: #9f580a;
+  color: #fffefa;
+}
+.offline-sync-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid #e7cd89;
+  border-radius: 14px;
+  background: #fcf6e4;
+  color: #5d420c;
+  font-size: .86rem;
+  font-weight: 640;
+}
+.offline-sync-bar .text-button {
+  min-height: 40px;
+  white-space: nowrap;
+  color: #14382b;
+}
+.transaction-status[data-status="OFFLINE_PENDING"] {
+  background: #fcf1d4;
+  color: #7c4c0a;
+}
+.voice-button {
+  min-height: 44px;
+  padding: 6px 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid #c6d5be;
+  border-radius: 999px;
+  background: #f4f7ec;
+  color: var(--brand);
+  font-size: .88rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.voice-button:hover:not(:disabled) { background: #e8f0db; }
+.voice-button:disabled { opacity: .5; cursor: default; }
+.voice-button[aria-pressed="true"] {
+  border-color: #b42318;
+  background: #feeceb;
+  color: #8e2524;
+}
+.voice-status {
+  margin-block: -6px 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #f4f7ec;
+  color: #2f5237;
+  font-size: .86rem;
+  font-weight: 600;
+}
+.voice-status.error {
+  background: #fdf1f0;
+  color: #8e2524;
+}
+.payment-visual {
+  transition: transform .28s ease;
+}
+.payment-visual.is-flipped {
+  transform: rotate(180deg);
+}
+.qr-customer-amount {
+  display: block;
+  margin-block-end: 4px;
+  font-size: 1.05rem;
+  font-weight: 780;
+  color: var(--brand);
+  letter-spacing: -.03em;
+}
+.flip-qr-button {
+  margin-block: 0 4px;
+  min-height: 44px;
+  font-size: .88rem;
+}
+.bank-guide {
+  width: 100%;
+  margin-block-start: 10px;
+  padding: 8px 12px;
+  border: 1px solid #d9e0d3;
+  border-radius: 12px;
+  background: #f6f8ed;
+  text-align: left;
+  font-size: .83rem;
+  color: var(--text);
+}
+.bank-guide summary {
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+  font-weight: 700;
+  color: #14382b;
+  cursor: pointer;
+}
+.bank-guide ul {
+  margin: 6px 0 2px;
+  padding-inline-start: 18px;
+}
+.bank-guide li {
+  margin-block: 4px;
+  line-height: 1.35;
+}

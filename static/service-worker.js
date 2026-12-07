@@ -1,4 +1,4 @@
-const CACHE_NAME = "puntocero-shell-v6";
+const CACHE_NAME = "puntocero-shell-v7";
 // Con señal pero sin datos, fetch puede colgarse decenas de segundos: pasado este tiempo se usa la copia guardada.
 const NETWORK_TIMEOUT = 4000;
 
@@ -32,6 +32,18 @@ self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== "GET" || url.origin !== self.location.origin) return;
+
+  if (url.pathname.startsWith("/assets/")) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(request);
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response.ok) cache.put(request, response.clone()).catch(() => {});
+      return response;
+    })());
+    return;
+  }
 
   if (request.mode === "navigate" && url.pathname === "/") {
     event.respondWith(fetchWithTimeout(request).catch(async () => {

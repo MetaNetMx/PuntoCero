@@ -8,6 +8,7 @@ const submitButton = byId("submit-charge");
 const cashButton = byId("submit-cash");
 const openPushButton = byId("open-push-dialog");
 const openTabFromChargeButton = byId("open-tab-from-charge");
+const voiceChargeButton = byId("voice-charge");
 const pushDialog = byId("push-dialog");
 const pushForm = byId("push-form");
 const creditTabForm = byId("credit-tab-form");
@@ -48,12 +49,32 @@ const statusLabels = {
   PENDING: "Pendiente",
   COMPLETED: "Pagado",
   FAILED: "No completado",
+  OFFLINE_PENDING: "Pendiente sync",
+};
+const OFFLINE_CASH_PREFIX = "puntocero.offline_cash.v1.";
+const SPANISH_NUMBERS = {
+  cero: 0, un: 1, uno: 1, una: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5,
+  seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10, once: 11, doce: 12,
+  trece: 13, catorce: 14, quince: 15, dieciseis: 16, diecisiete: 17,
+  dieciocho: 18, diecinueve: 19, veinte: 20, veintiun: 21, veintiuno: 21,
+  veintiuna: 21, veintidos: 22, veintitres: 23, veinticuatro: 24,
+  veinticinco: 25, veintiseis: 26, veintisiete: 27, veintiocho: 28, veintinueve: 29,
+  treinta: 30, cuarenta: 40, cincuenta: 50, sesenta: 60, setenta: 70,
+  ochenta: 80, noventa: 90, cien: 100, ciento: 100,
+  doscientos: 200, doscientas: 200, trescientos: 300, trescientas: 300,
+  cuatrocientos: 400, cuatrocientas: 400, quinientos: 500, quinientas: 500,
+  seiscientos: 600, seiscientas: 600, setecientos: 700, setecientas: 700,
+  ochocientos: 800, ochocientas: 800, novecientos: 900, novecientas: 900,
 };
 
 let amountInput = "";
 let submitting = false;
 let currentCharge = null;
 let activeCustomerPhone = "";
+let qrFlipped = false;
+let offlineSyncBusy = false;
+let speechRecognizer = null;
+let voiceListening = false;
 let watcher = null;
 let cashAttempt = null;
 // Conserva el request_id de un QR cuyo envío quedó en duda, para que reintentar recupere el mismo QR.
@@ -103,6 +124,7 @@ function updateChargeButton() {
   openTabFromChargeButton.disabled = !activeUser || submitting || Boolean(cashAttempt || currentCharge) || !validAmount;
   const locked = !activeUser || submitting || Boolean(currentCharge || cashAttempt);
   for (const control of amountControls) control.disabled = locked;
+  if (voiceChargeButton) voiceChargeButton.disabled = locked;
   byId("discard-cash").hidden = !cashAttempt || submitting || Boolean(currentCharge);
 }
 
@@ -247,7 +269,11 @@ function finishMessage(charge) {
       ? "El cobro de prueba se canceló."
       : "No se confirmó el pago. Si el cliente sí pagó, el cobro aparecerá como pagado en Corte.";
   }
-  if (charge.payment_method === "CASH") return "La venta quedó registrada en el corte de hoy.";
+  if (charge.payment_method === "CASH") {
+    return charge.offline_pending
+      ? "Guardado sin señal en este dispositivo. Se sincronizará automáticamente al volver tu internet."
+      : "La venta quedó registrada en el corte de hoy.";
+  }
   if (charge.is_mock) return "El cobro de demostración quedó registrado.";
   return "El pago quedó registrado.";
 }
@@ -321,7 +347,9 @@ function renderPayment(charge) {
   paymentDialog.dataset.status = charge.status;
   paymentDialog.dataset.expired = String(expired);
   paymentTitle.textContent = isPaid
-    ? isCash ? "Efectivo registrado" : charge.is_mock ? "Cobro de prueba registrado" : "¡Cobro recibido!"
+    ? isCash
+      ? (charge.offline_pending ? "Efectivo guardado sin señal" : "Efectivo registrado")
+      : charge.is_mock ? "Cobro de prueba registrado" : "¡Cobro recibido!"
     : isPending
       ? expired
         ? (isPush ? "Notificación vencida" : "QR vencido")
@@ -351,6 +379,7 @@ function renderPayment(charge) {
   byId("payment-visual").hidden = !showQr;
   if (showQr && paymentImage.getAttribute("src") !== qrPath) paymentImage.src = qrPath;
   if (!showQr) paymentImage.removeAttribute("src");
+  renderQrFlip();
 
   byId("success-mark").hidden = !isPaid;
   byId("payment-pending").hidden = !isPending;
@@ -382,8 +411,32 @@ function renderPayment(charge) {
     byId("share-push-guide").href = whatsappURL(pushMsg, phoneForWa);
   }
   byId("fallback-push-qr").disabled = submitting || codiConfig?.codi_available !== true;
+  byId("bank-guide").hidden = !(isPending && !isCash);
   byId("finish-payment").hidden = isPending;
   byId("cancel-payment").hidden = !isPending || isCash;
+}
+
+function renderQrFlip() {
+  const visual = byId("payment-visual");
+  const flipButton = byId("flip-qr");
+  const customerAmount = byId("qr-customer-amount");
+  const showFlip = Boolean(
+    currentCharge && currentCharge.payment_method === "CODI" &&
+    currentCharge.status === "PENDING" && !qrIsExpired(currentCharge),
+  );
+  if (!showFlip) qrFlipped = false;
+  visual.classList.toggle("is-flipped", showFlip && qrFlipped);
+  flipButton.hidden = !showFlip;
+  flipButton.setAttribute("aria-pressed", String(showFlip && qrFlipped));
+  flipButton.textContent = qrFlipped ? "↻ Volver QR a mi vista" : "↻ Girar QR 180° para el cliente";
+  customerAmount.hidden = !(showFlip && qrFlipped);
+  customerAmount.textContent = showFlip && qrFlipped ? money.format(currentCharge.amount) + " MXN" : "";
+}
+
+function toggleQrFlip() {
+  if (!currentCharge || currentCharge.payment_method !== "CODI" || currentCharge.status !== "PENDING") return;
+  qrFlipped = !qrFlipped;
+  renderQrFlip();
 }
 
 function whatsappURL(message, phone10 = "") {
@@ -450,6 +503,8 @@ async function fallbackPushToQr() {
     if (version !== sessionVersion) return;
     stopWatching();
     stopCountdown();
+    qrFlipped = false;
+    byId("bank-guide").open = false;
     currentCharge = qrCharge;
     renderPayment(qrCharge);
     if (qrCharge.status === "PENDING") {
@@ -649,12 +704,154 @@ async function cancelCharge() {
   }
 }
 
+function offlineCashKey(userId) {
+  return OFFLINE_CASH_PREFIX + userId;
+}
+
+function readOfflineCashQueue(userId = activeUser?.id) {
+  if (!userId) return [];
+  try {
+    const raw = window.localStorage.getItem(offlineCashKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => (
+      item && typeof item.request_id === "string" && item.request_id.length >= 16 &&
+      typeof item.amount === "number" && Number.isFinite(item.amount) && item.amount >= 1 &&
+      typeof item.concept === "string" && typeof item.created_at === "string"
+    ));
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineCashQueue(items, userId = activeUser?.id) {
+  if (!userId) return;
+  try {
+    if (!items.length) window.localStorage.removeItem(offlineCashKey(userId));
+    else window.localStorage.setItem(offlineCashKey(userId), JSON.stringify(items));
+  } catch {
+    // Almacenamiento lleno o restringido.
+  }
+}
+
+function enqueueOfflineCash(attempt) {
+  if (!activeUser) return null;
+  const queue = readOfflineCashQueue();
+  const existing = queue.find((item) => item.request_id === attempt.request_id);
+  const entry = existing || {
+    request_id: attempt.request_id,
+    amount: attempt.amount,
+    concept: (attempt.concept || "Venta en efectivo").slice(0, 40),
+    created_at: new Date().toISOString(),
+  };
+  if (!existing) {
+    queue.push(entry);
+    writeOfflineCashQueue(queue);
+  }
+  renderOfflineSyncBar();
+  return entry;
+}
+
+function offlinePendingAsTransactions() {
+  return readOfflineCashQueue().slice().reverse().map((item) => ({
+    id: "offline-" + item.request_id,
+    amount: item.amount,
+    concept: item.concept || "Venta en efectivo",
+    reference: "Local",
+    status: "OFFLINE_PENDING",
+    payment_method: "CASH",
+    is_mock: false,
+    created_at: item.created_at,
+    completed_at: item.created_at,
+  }));
+}
+
+function renderOfflineSyncBar() {
+  const bar = byId("offline-sync-bar");
+  const text = byId("offline-sync-text");
+  const button = byId("sync-offline-now");
+  const badge = byId("sales-badge");
+  const queue = activeUser ? readOfflineCashQueue() : [];
+  const count = queue.length;
+
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+  bar.hidden = count === 0;
+  if (count > 0) {
+    const total = queue.reduce((sum, item) => sum + item.amount, 0);
+    text.textContent = (count === 1 ? "1 venta en efectivo sin sincronizar (" : count + " ventas en efectivo sin sincronizar (") +
+      money.format(total) + ")";
+    button.disabled = offlineSyncBusy;
+    button.textContent = offlineSyncBusy ? "Sincronizando…" : "Sincronizar";
+  }
+  if (activeUser && (lastDaily || count > 0)) {
+    renderTransactions(lastDaily ? lastDaily.transactions : []);
+  }
+}
+
+async function syncOfflineCashQueue({ userTriggered = false } = {}) {
+  if (!activeUser || offlineSyncBusy) return;
+  const userId = activeUser.id;
+  const initialQueue = readOfflineCashQueue(userId);
+  if (!initialQueue.length) {
+    renderOfflineSyncBar();
+    return;
+  }
+  if (navigator.onLine === false && !userTriggered) {
+    renderOfflineSyncBar();
+    return;
+  }
+
+  offlineSyncBusy = true;
+  renderOfflineSyncBar();
+  const version = sessionVersion;
+  let remaining = initialQueue.slice();
+  let syncedCount = 0;
+
+  try {
+    while (remaining.length > 0) {
+      const next = remaining[0];
+      try {
+        await postJSON("/api/cash-sales", {
+          amount: next.amount,
+          concept: next.concept,
+          request_id: next.request_id,
+        }, { timeout: 10000 });
+        if (version !== sessionVersion) return;
+        remaining = readOfflineCashQueue(userId).filter((item) => item.request_id !== next.request_id);
+        writeOfflineCashQueue(remaining, userId);
+        syncedCount += 1;
+      } catch (error) {
+        if (version !== sessionVersion) return;
+        if (error.status === 409 || error.status === 422) {
+          remaining = readOfflineCashQueue(userId).filter((item) => item.request_id !== next.request_id);
+          writeOfflineCashQueue(remaining, userId);
+          continue;
+        }
+        break;
+      }
+    }
+  } finally {
+    if (version === sessionVersion) {
+      offlineSyncBusy = false;
+      renderOfflineSyncBar();
+    }
+  }
+
+  if (version === sessionVersion && syncedCount > 0) {
+    announce(syncedCount === 1 ? "1 venta en efectivo sincronizada" : syncedCount + " ventas en efectivo sincronizadas");
+    refreshSales();
+  }
+}
+
 function renderTransactions(transactions) {
   const list = byId("transaction-list");
   const status = byId("history-status");
+  const combined = [...offlinePendingAsTransactions(), ...(transactions || [])];
   const fragment = document.createDocumentFragment();
 
-  for (const transaction of transactions) {
+  for (const transaction of combined) {
     const item = document.createElement("li");
     const summary = document.createElement("div");
     summary.className = "transaction-main";
@@ -665,7 +862,7 @@ function renderTransactions(transactions) {
     time.className = "transaction-time";
     const happenedAt = new Date(transaction.completed_at || transaction.created_at);
     const method = transaction.payment_method === "CASH"
-      ? "Efectivo"
+      ? (transaction.status === "OFFLINE_PENDING" ? "Efectivo sin señal" : "Efectivo")
       : transaction.payment_method === "CODI_PUSH"
         ? (transaction.is_mock ? "Push demo" : "CoDi Push") +
           (transaction.customer_phone_last4 ? " ••••" + transaction.customer_phone_last4 : "")
@@ -691,8 +888,8 @@ function renderTransactions(transactions) {
   }
 
   list.replaceChildren(fragment);
-  list.hidden = transactions.length === 0;
-  status.hidden = transactions.length > 0;
+  list.hidden = combined.length === 0;
+  status.hidden = combined.length > 0;
   status.textContent = "Aún no hay movimientos hoy.";
 }
 
@@ -719,9 +916,13 @@ async function refreshSales() {
     renderTransactions(daily.transactions);
   } catch {
     if (request !== historyRequest) return;
-    const status = byId("history-status");
-    status.hidden = false;
-    status.textContent = "No se pudo actualizar el corte. Puedes volver a intentarlo.";
+    if (readOfflineCashQueue().length > 0) {
+      renderTransactions(lastDaily ? lastDaily.transactions : []);
+    } else {
+      const status = byId("history-status");
+      status.hidden = false;
+      status.textContent = "No se pudo actualizar el corte. Puedes volver a intentarlo.";
+    }
   } finally {
     if (request === historyRequest) refreshButton.disabled = false;
   }
@@ -759,6 +960,38 @@ async function createSale(method) {
   updateChargeButton();
 
   const version = sessionVersion;
+  const finishOfflineCash = () => {
+    const queued = enqueueOfflineCash(cashAttempt);
+    if (!queued) return false;
+    const localCharge = {
+      id: "offline-" + queued.request_id,
+      amount: queued.amount,
+      concept: queued.concept,
+      reference: "Local",
+      status: "COMPLETED",
+      commission_saved: 0,
+      payment_method: "CASH",
+      is_mock: false,
+      offline_pending: true,
+      created_at: queued.created_at,
+      completed_at: queued.created_at,
+    };
+    cashAttempt = null;
+    activeCustomerPhone = "";
+    currentCharge = localCharge;
+    openPayment();
+    announcePayment(localCharge);
+    announce("Venta en efectivo guardada sin señal. Se sincronizará al reconectar.");
+    return true;
+  };
+
+  if (isCash && navigator.onLine === false) {
+    finishOfflineCash();
+    submitting = false;
+    updateChargeButton();
+    return;
+  }
+
   try {
     // Generar el QR incluye una llamada a Pey: en 3G puede tardar más que una consulta normal.
     const charge = isCash
@@ -784,6 +1017,9 @@ async function createSale(method) {
       if ([400, 409, 422].includes(error.status)) {
         cashAttempt = null;
         message = "Revisa el monto y el concepto en Caja, y confirma en Corte si la venta ya se registró.";
+      } else if (!error.status || error.status >= 500) {
+        if (finishOfflineCash()) return;
+        message = "No se pudo confirmar el registro. Usa Reintentar efectivo para verificar la misma venta.";
       } else {
         message = "No se pudo confirmar el registro. Usa Reintentar efectivo para verificar la misma venta.";
       }
@@ -811,6 +1047,12 @@ function clearCharge() {
   stopCountdown();
   currentCharge = null;
   activeCustomerPhone = "";
+  qrFlipped = false;
+  if (speechRecognizer) {
+    try { speechRecognizer.abort(); } catch {}
+    speechRecognizer = null;
+  }
+  setVoiceListening(false);
   cashAttempt = null;
   codiAttempt = null;
   spokenChargeId = null;
@@ -818,7 +1060,9 @@ function clearCharge() {
   amountInput = "";
   form.reset();
   byId("concept-details").open = false;
+  byId("bank-guide").open = false;
   showChargeError();
+  showVoiceStatus();
   renderAmount();
   if (paymentDialog.open) paymentDialog.close();
   paymentImage.removeAttribute("src");
@@ -833,6 +1077,196 @@ function clearCharge() {
 function nextCharge() {
   clearCharge();
   form.querySelector(".keypad button").focus({ preventScroll: true });
+}
+
+function stripAccents(text) {
+  return String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+
+function showVoiceStatus(message = "", error = false) {
+  const el = byId("voice-status");
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = !message;
+  el.classList.toggle("error", error);
+}
+
+function setVoiceListening(active) {
+  voiceListening = active;
+  if (!voiceChargeButton) return;
+  voiceChargeButton.setAttribute("aria-pressed", String(active));
+  voiceChargeButton.textContent = active ? "⏹️ Escuchando" : "🎙️ Dictar";
+}
+
+function consumeSpanishInteger(tokens, startIndex) {
+  let i = startIndex;
+  let total = 0;
+  let current = 0;
+  let consumed = false;
+  while (i < tokens.length) {
+    const word = tokens[i];
+    if (word === "y") {
+      if (consumed && i + 1 < tokens.length && (tokens[i + 1] in SPANISH_NUMBERS || tokens[i + 1] === "mil")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (word === "mil") {
+      total += (current || 1) * 1000;
+      current = 0;
+      consumed = true;
+      i += 1;
+      continue;
+    }
+    if (word === "cientos" && current > 0 && current < 10) {
+      current *= 100;
+      consumed = true;
+      i += 1;
+      continue;
+    }
+    if (word in SPANISH_NUMBERS) {
+      current += SPANISH_NUMBERS[word];
+      consumed = true;
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return consumed ? { value: total + current, nextIndex: i } : null;
+}
+
+function parseSpanishVoiceCharge(rawTranscript) {
+  const cleaned = String(rawTranscript || "").replace(/[¡!¿?]/g, " ").trim();
+  if (!cleaned) return null;
+  const origTokens = cleaned.split(/\s+/);
+  const normTokens = origTokens.map((tok) => stripAccents(tok).toLowerCase().replace(/^[^a-z0-9$]+|[^a-z0-9.,]+$/g, ""));
+
+  let i = 0;
+  const leadingFillers = new Set(["cobra", "cobrar", "cobrale", "pon", "ponle", "registra", "registrar", "son", "serian", "cobro", "venta", "pago", "dame"]);
+  while (i < normTokens.length && leadingFillers.has(normTokens[i])) {
+    i += 1;
+    if (i < normTokens.length && normTokens[i] === "de") i += 1;
+  }
+  if (i >= normTokens.length) return null;
+
+  let pesos = null;
+  let centavos = 0;
+  let hasCents = false;
+
+  const numMatch = normTokens[i].match(/^\$?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?$/);
+  if (numMatch) {
+    pesos = Number(numMatch[1].replace(/,/g, ""));
+    if (numMatch[2] !== undefined) {
+      centavos = Number(numMatch[2].padEnd(2, "0"));
+      hasCents = true;
+    }
+    i += 1;
+  } else {
+    const parsedInt = consumeSpanishInteger(normTokens, i);
+    if (!parsedInt) return null;
+    pesos = parsedInt.value;
+    i = parsedInt.nextIndex;
+  }
+
+  if (i < normTokens.length && ["peso", "pesos", "mxn"].includes(normTokens[i])) i += 1;
+
+  if (!hasCents && i < normTokens.length && (normTokens[i] === "con" || normTokens[i] === "punto")) {
+    const nextIdx = i + 1;
+    if (nextIdx < normTokens.length) {
+      if (/^\d{1,2}$/.test(normTokens[nextIdx])) {
+        centavos = normTokens[i] === "punto" && normTokens[nextIdx].length === 1
+          ? Number(normTokens[nextIdx]) * 10
+          : Number(normTokens[nextIdx]);
+        i = nextIdx + 1;
+        if (i < normTokens.length && ["centavo", "centavos"].includes(normTokens[i])) i += 1;
+      } else {
+        const parsedCents = consumeSpanishInteger(normTokens, nextIdx);
+        if (parsedCents && parsedCents.value >= 0 && parsedCents.value <= 99) {
+          centavos = parsedCents.value;
+          i = parsedCents.nextIndex;
+          if (i < normTokens.length && ["centavo", "centavos"].includes(normTokens[i])) i += 1;
+        }
+      }
+    }
+  }
+
+  const totalCents = pesos * 100 + centavos;
+  if (!Number.isFinite(totalCents) || totalCents < 100 || totalCents > maxAmountCents) return null;
+
+  if (i < normTokens.length && ["de", "por", "para", "concepto", "en"].includes(normTokens[i])) i += 1;
+  let concept = origTokens.slice(i).join(" ").replace(/\s+/g, " ").trim().slice(0, 40);
+  if (concept) concept = concept.charAt(0).toUpperCase() + concept.slice(1);
+  return { cents: totalCents, concept };
+}
+
+function applyVoiceTranscript(transcript) {
+  const parsed = parseSpanishVoiceCharge(transcript);
+  if (!parsed) {
+    showVoiceStatus('No entendí el monto en "' + transcript + '". Di por ejemplo: "ciento veinte pesos de tacos".', true);
+    return false;
+  }
+  amountInput = parsed.cents % 100 ? (parsed.cents / 100).toFixed(2) : String(parsed.cents / 100);
+  if (parsed.concept) {
+    byId("concept").value = parsed.concept;
+    byId("concept-details").open = true;
+  }
+  showChargeError();
+  renderAmount();
+  const label = "Dictado: " + money.format(parsed.cents / 100) + (parsed.concept ? " · " + parsed.concept : "") +
+    " — elige QR CoDi o Efectivo.";
+  showVoiceStatus(label);
+  announce(label);
+  return true;
+}
+
+function toggleVoiceCharge() {
+  if (!activeUser || submitting || currentCharge || cashAttempt) return;
+  if (voiceListening && speechRecognizer) {
+    try { speechRecognizer.stop(); } catch {}
+    return;
+  }
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (typeof Recognition !== "function") {
+    showVoiceStatus("Tu navegador no soporta dictado por voz. Prueba en Chrome.", true);
+    return;
+  }
+  const recognizer = new Recognition();
+  speechRecognizer = recognizer;
+  recognizer.lang = "es-MX";
+  recognizer.interimResults = false;
+  recognizer.maxAlternatives = 1;
+  recognizer.continuous = false;
+
+  recognizer.onstart = () => {
+    setVoiceListening(true);
+    showVoiceStatus('Escuchando… di por ejemplo: "ciento veinticinco pesos de tacos".');
+  };
+  recognizer.onresult = (event) => {
+    const transcript = event?.results?.[0]?.[0]?.transcript || "";
+    if (transcript) applyVoiceTranscript(transcript);
+  };
+  recognizer.onerror = (event) => {
+    const code = event?.error || "";
+    if (code === "not-allowed" || code === "service-not-allowed") {
+      showVoiceStatus("Permite el acceso al micrófono para dictar cobros por voz.", true);
+    } else if (code === "no-speech") {
+      showVoiceStatus("No escuché voz. Toca Dictar e inténtalo de nuevo.", true);
+    } else if (code !== "aborted") {
+      showVoiceStatus("No se pudo escuchar el cobro. Intenta de nuevo o usa el teclado.", true);
+    }
+  };
+  recognizer.onend = () => {
+    if (speechRecognizer === recognizer) speechRecognizer = null;
+    setVoiceListening(false);
+  };
+  try {
+    recognizer.start();
+  } catch {
+    speechRecognizer = null;
+    setVoiceListening(false);
+    showVoiceStatus("No se pudo iniciar el micrófono. Intenta de nuevo.", true);
+  }
 }
 
 function cleanMxPhone(value) {
@@ -1452,11 +1886,14 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   setAuthMessage(message, error);
   if (signedIn) {
     selectSection("cobrar");
+    renderOfflineSyncBar();
     readMode();
     refreshSales();
     refreshCreditTabs();
+    syncOfflineCashQueue();
     if (focus) byId("charge-title").focus();
   } else {
+    renderOfflineSyncBar();
     window.speechSynthesis?.cancel();
     if (focus) authEmail.focus();
   }
@@ -1728,6 +2165,9 @@ paymentDialog.addEventListener("close", () => {
 byId("finish-payment").addEventListener("click", nextCharge);
 byId("cancel-payment").addEventListener("click", cancelCharge);
 byId("fallback-push-qr").addEventListener("click", fallbackPushToQr);
+byId("flip-qr").addEventListener("click", toggleQrFlip);
+byId("voice-charge").addEventListener("click", toggleVoiceCharge);
+byId("sync-offline-now").addEventListener("click", () => syncOfflineCashQueue({ userTriggered: true }));
 byId("refresh-sales").addEventListener("click", refreshSales);
 byId("share-sales").addEventListener("click", shareSales);
 byId("discard-cash").addEventListener("click", () => {
@@ -1743,13 +2183,22 @@ document.addEventListener("visibilitychange", () => {
   // Android congela la pestaña en segundo plano: al volver, el estado puede haber cambiado.
   if (document.visibilityState !== "visible" || !activeUser) return;
   checkChargeNow();
+  syncOfflineCashQueue();
   if (!byId("ventas").hidden) refreshSales();
   if (!byId("libretita").hidden) refreshCreditTabs();
 });
 
+window.addEventListener("offline", () => {
+  if (!activeUser) return;
+  const badge = byId("mode-chip");
+  badge.dataset.mode = "offline";
+  badge.textContent = "Sin conexión";
+  renderOfflineSyncBar();
+});
 window.addEventListener("online", () => {
   if (activeUser) {
     readMode();
+    syncOfflineCashQueue();
     refreshSales();
     refreshCreditTabs();
     if (!byId("banco").hidden) loadBankAccount();

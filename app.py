@@ -889,7 +889,7 @@ def create_app(
         headers["X-Content-Type-Options"] = "nosniff"
         headers.setdefault("Referrer-Policy", "same-origin")
         headers.setdefault("X-Frame-Options", "DENY")
-        headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+        headers.setdefault("Permissions-Policy", "camera=(), microphone=(self), geolocation=(), payment=()")
         if path == "/":
             headers.setdefault("Content-Security-Policy", (
                 "default-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; "
@@ -1701,6 +1701,13 @@ def create_app(
                 f'<img src="/pago/{token}/qr" alt="Código QR del cobro" width="240" height="240">'
                 f"<p>{notice}</p>"
                 f'<p><a href="/pago/{token}/qr" download="cobro-{charge["reference"]}.svg">Descargar QR</a></p>'
+                '<details class="guide"><summary>¿Cómo pago con mi banco?</summary><ul>'
+                '<li><strong>BBVA:</strong> App BBVA → CoDi® → Pagar / Escanear QR.</li>'
+                '<li><strong>Banco Azteca:</strong> App → CoDi® → Pagar con QR.</li>'
+                '<li><strong>Santander:</strong> SuperMóvil → CoDi® → Pagar.</li>'
+                '<li><strong>Banorte:</strong> Banorte Móvil → CoDi® → Pagar con QR.</li>'
+                '<li><strong>Banamex / HSBC / Scotiabank:</strong> CoDi® → Pagar.</li>'
+                '</ul></details>'
                 "<p class=muted>Esta página se actualiza sola al confirmarse el pago.</p>"
             )
             refresh = '<meta http-equiv="refresh" content="10">'
@@ -1713,6 +1720,8 @@ body {{ margin: 0; min-height: 100dvh; display: grid; place-items: center; backg
 main {{ box-sizing: border-box; width: min(100% - 2rem, 420px); padding: 2rem; text-align: center; border-radius: 1.5rem; background: white; }}
 img {{ max-width: 100%; height: auto; }} h1 {{ margin: .5rem 0; }} p {{ overflow-wrap: anywhere; }}
 a {{ color: #14382b; font-weight: 600; }} .muted {{ color: #4b6b5f; font-size: .9rem; }} .ok {{ font-size: 1.25rem; font-weight: 700; }}
+.guide {{ margin: 1rem 0; padding: .75rem 1rem; border-radius: .75rem; background: #f6f8ed; text-align: left; font-size: .88rem; }}
+.guide summary {{ cursor: pointer; font-weight: 700; }} .guide ul {{ margin: .5rem 0 0; padding-left: 1.1rem; }} .guide li {{ margin: .25rem 0; }}
 </style></head><body><main><strong>PuntoCero</strong>
 <h1>${charge["amount_cents"] / 100:,.2f} MXN</h1>
 <p>Referencia {charge["reference"]}</p>{detail}

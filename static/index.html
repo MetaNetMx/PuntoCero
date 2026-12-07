@@ -69,14 +69,21 @@
     <nav class="merchant-nav" id="merchant-nav" aria-label="Navegación de PuntoCero">
       <button type="button" data-section="cobrar" aria-current="page" aria-controls="cobrar">Caja</button>
       <button type="button" data-section="libretita" aria-controls="libretita">Libretita <span class="nav-badge" id="tab-badge" hidden>0</span></button>
-      <button type="button" data-section="ventas" aria-controls="ventas">Corte</button>
+      <button type="button" data-section="ventas" aria-controls="ventas">Corte <span class="nav-badge nav-badge-warn" id="sales-badge" hidden>0</span></button>
       <button type="button" data-section="banco" aria-controls="banco">Activar</button>
     </nav>
+
+    <div class="offline-sync-bar" id="offline-sync-bar" role="status" hidden>
+      <span id="offline-sync-text"></span>
+      <button type="button" class="text-button" id="sync-offline-now">Sincronizar</button>
+    </div>
 
     <section id="cobrar" aria-labelledby="charge-title" class="charge-panel">
       <div class="section-heading">
         <h1 id="charge-title" tabindex="-1">Nuevo cobro</h1>
+        <button type="button" class="voice-button" id="voice-charge" aria-pressed="false" aria-label="Dictar monto por voz">🎙️ Dictar</button>
       </div>
+      <p id="voice-status" class="voice-status" role="status" hidden></p>
 
       <form id="charge-form">
         <div class="amount-card">
@@ -261,8 +268,10 @@
     <div class="dialog-body">
       <button type="button" class="dialog-close text-button" id="close-payment" aria-label="Cerrar detalle del cobro">×</button>
       <div id="payment-visual" class="payment-visual" hidden>
+        <span id="qr-customer-amount" class="qr-customer-amount" hidden></span>
         <img id="payment-qr" alt="Código QR de este cobro" width="210" height="210">
       </div>
+      <button type="button" class="text-button flip-qr-button" id="flip-qr" aria-pressed="false" hidden>↻ Girar QR 180° para el cliente</button>
       <div class="success-mark" id="success-mark" aria-hidden="true" hidden>✓</div>
       <h2 id="payment-title" tabindex="-1">Escanear QR</h2>
       <p id="payment-amount" class="payment-amount"></p>
@@ -283,6 +292,17 @@
         <a class="button button-secondary" id="share-push-guide" href="https://wa.me/" target="_blank" rel="noopener noreferrer">Avisar por WhatsApp</a>
         <button class="button button-subtle" id="fallback-push-qr" type="button">¿No le llegó? Cobrar con QR</button>
       </div>
+      <details class="bank-guide" id="bank-guide" hidden>
+        <summary>¿Cómo pagar con tu banco?</summary>
+        <ul>
+          <li><strong>BBVA:</strong> App BBVA → <strong>CoDi®</strong> → <em>Pagar</em> (QR) o <em>Mensajes de cobro</em>.</li>
+          <li><strong>Banco Azteca:</strong> App → <strong>CoDi®</strong> → <em>Pagar con QR</em> o <em>Cobros pendientes</em>.</li>
+          <li><strong>Santander:</strong> SuperMóvil → <strong>CoDi®</strong> → <em>Pagar</em> o <em>Notificaciones</em>.</li>
+          <li><strong>Banorte:</strong> Banorte Móvil → <strong>CoDi®</strong> → <em>Pagar con QR</em> o <em>Mensajes de cobro</em>.</li>
+          <li><strong>Banamex / HSBC / Scotiabank:</strong> <strong>CoDi®</strong> → <em>Pagar</em> / <em>Mensajes recibidos</em>.</li>
+          <li><strong>Nu / Mercado Pago:</strong> Sin bandeja CoDi Push (usa QR CoDi con banco tradicional).</li>
+        </ul>
+      </details>
       <button class="button button-primary" id="finish-payment" type="button" hidden>Nuevo cobro</button>
       <button class="text-button" id="cancel-payment" type="button" hidden>Cancelar este cobro</button>
     </div>
