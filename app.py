@@ -47,6 +47,7 @@ LOCAL_ORIGIN = "http://127.0.0.1:8768"
 MEXICO_CITY = ZoneInfo("America/Mexico_City")
 PEY_ROOT = "https://api.pey.mx"
 PEY_URL = f"{PEY_ROOT}/codi/qr"
+PEY_PN_URL = f"{PEY_ROOT}/codi/pn"
 PEY_BANK_URL = f"{PEY_ROOT}/bank-account"
 QR_DURATION = 600
 # Un pago autorizado en los últimos segundos del QR puede notificarse después de su vencimiento.
@@ -59,12 +60,23 @@ MAX_STREAMS_PER_USER = 4
 COMMISSION_RATE = Decimal("0.0406")
 NO_STORE = {"Cache-Control": "no-store"}
 PENDING, COMPLETED, FAILED = "PENDING", "COMPLETED", "FAILED"
-CODI, CASH = "CODI", "CASH"
+CODI, CODI_PUSH, CASH = "CODI", "CODI_PUSH", "CASH"
+TAB_OPEN, TAB_PAID, TAB_CANCELED = "OPEN", "PAID", "CANCELED"
 REGISTERING, ACTIVE, BANK_ERROR = "REGISTERING", "ACTIVE", "ERROR"
 LOGGER = logging.getLogger(__name__)
 Amount = Annotated[Decimal, Field(ge=1, le=999999.99, decimal_places=2, allow_inf_nan=False)]
 PeyBankId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")]
 Clabe = Annotated[str, Field(pattern=r"^[0-9]{18}$")]
+Phone10 = Annotated[str, Field(pattern=r"^[0-9]{10}$")]
+
+
+def normalize_mx_phone(value):
+    if not isinstance(value, str):
+        return value
+    digits = "".join(ch for ch in value if ch.isdigit())
+    if len(digits) == 12 and digits.startswith("52"):
+        digits = digits[2:]
+    return digits
 
 
 def environment_flag(name: str, default: bool) -> bool:
@@ -168,6 +180,29 @@ class Charge(Base):
     payment_method: Mapped[str] = mapped_column(default=CODI, server_default=CODI)
     request_id: Mapped[UUID | None] = mapped_column(Uuid)
     pey_bank_account_id: Mapped[str | None]
+    customer_phone_last4: Mapped[str | None]
+    credit_tab_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("credit_tabs.id"))
+
+
+class CreditTab(Base):
+    """La Libretita: cuentas fiadas del comercio popular conectadas a CoDi Push y QR."""
+
+    __tablename__ = "credit_tabs"
+    __table_args__ = (
+        Index("ix_credit_tabs_owner_mode_status", "user_id", "is_mock", "status", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid)
+    customer_name: Mapped[str]
+    phone: Mapped[str]
+    concept: Mapped[str] = mapped_column(default="Fiado PuntoCero")
+    amount_cents: Mapped[int]
+    status: Mapped[str] = mapped_column(default=TAB_OPEN)
+    last_charge_id: Mapped[str | None] = mapped_column(ForeignKey("transactions.id"))
+    created_at: Mapped[float]
+    paid_at: Mapped[float | None]
+    is_mock: Mapped[bool] = mapped_column(default=False)
 
 
 class BankAccount(Base):
@@ -225,6 +260,44 @@ class ChargeInput(BaseModel):
 class CodiChargeInput(ChargeInput):
     # Opcional para clientes anteriores; con él, reintentar tras un corte de red no genera otro QR.
     request_id: UUID | None = None
+
+
+class PushChargeInput(ChargeInput):
+    phone_number: Phone10
+    request_id: UUID | None = None
+    credit_tab_id: UUID | None = None
+
+    @field_validator("phone_number", mode="before")
+    @classmethod
+    def clean_phone(cls, value):
+        return normalize_mx_phone(value)
+
+
+class CreditTabInput(ChargeInput):
+    customer_name: str = Field(min_length=1, max_length=60)
+    phone: Phone10
+
+    @field_validator("customer_name", mode="before")
+    @classmethod
+    def clean_customer_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("phone", mode="before")
+    @classmethod
+    def clean_phone(cls, value):
+        return normalize_mx_phone(value)
+
+
+class TabChargeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: UUID | None = None
+
+
+class TabCashInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: UUID
 
 
 class CashSaleInput(ChargeInput):
@@ -292,10 +365,23 @@ class PeyQR(BaseModel):
         return value
 
 
+class PeyPushResult(BaseModel):
+    id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class PeyPaymentEvent(BaseModel):
     type: Literal["codi.qr.payment_received"]
     codiQrId: str = Field(min_length=1, max_length=128)
     transactionId: str = Field(min_length=1, max_length=128)
+    amount: Amount
+    datePaid: int = Field(ge=0, le=253402300799, strict=True)
+    bankAccountId: PeyBankId | None = None
+
+
+class PeyPushPaymentEvent(BaseModel):
+    type: Literal["codi.pn.payment_received"]
+    transactionId: str = Field(min_length=1, max_length=128)
+    numRef: str = Field(pattern=r"^[0-9]{1,7}$")
     amount: Amount
     datePaid: int = Field(ge=0, le=253402300799, strict=True)
     bankAccountId: PeyBankId | None = None
@@ -328,12 +414,29 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
         "payment_method": charge.payment_method,
         "is_mock": charge.is_mock,
         "qr_data": charge.qr_data,
-        # El QR ya no se puede escanear, pero se sigue esperando un aviso de pago tardío.
+        "customer_phone_last4": charge.customer_phone_last4,
+        "credit_tab_id": str(charge.credit_tab_id) if charge.credit_tab_id else None,
+        # El QR o Push ya no se puede autorizar, pero se sigue esperando un aviso de pago tardío.
         "qr_expired": qr_expired,
         "payment_url": payment_url,
         "created_at": to_iso(charge.created_at),
         "completed_at": to_iso(charge.completed_at),
         "expires_at": to_iso(charge.expires_at),
+    }
+
+
+def credit_tab_state(tab: CreditTab) -> dict:
+    return {
+        "id": str(tab.id),
+        "customer_name": tab.customer_name,
+        "phone_last4": tab.phone[-4:],
+        "concept": tab.concept,
+        "amount": tab.amount_cents / 100,
+        "status": tab.status,
+        "last_charge_id": tab.last_charge_id,
+        "is_mock": tab.is_mock,
+        "created_at": to_iso(tab.created_at),
+        "paid_at": to_iso(tab.paid_at),
     }
 
 
@@ -404,7 +507,7 @@ def daily_totals(charges: list[Charge], bounds: tuple[float, float] | None = Non
     return {
         "total_ventas": sum(charge.amount_cents for charge in real) / 100,
         "total_efectivo": sum(charge.amount_cents for charge in real if charge.payment_method == CASH) / 100,
-        "total_codi": sum(charge.amount_cents for charge in real if charge.payment_method == CODI) / 100,
+        "total_codi": sum(charge.amount_cents for charge in real if charge.payment_method in (CODI, CODI_PUSH)) / 100,
         "total_ahorrado_comisiones": sum(charge.commission_saved_cents for charge in real) / 100,
         "transacciones_exitosas": len(real),
         "total_simulado": sum(charge.amount_cents for charge in simulated) / 100,
@@ -488,6 +591,16 @@ def find_charge(session: Session, charge_id: str, user_id: UUID) -> Charge:
     return charge
 
 
+def mark_credit_tab_paid(session: Session, charge: Charge, paid_at: float) -> None:
+    if charge.credit_tab_id is None:
+        return
+    session.execute(update(CreditTab).where(
+        CreditTab.id == charge.credit_tab_id,
+        CreditTab.user_id == charge.user_id,
+        CreditTab.status == TAB_OPEN,
+    ).values(status=TAB_PAID, last_charge_id=charge.id, paid_at=paid_at))
+
+
 def settle_due_charges(session: Session, is_mock: bool, *, user_id: UUID | None = None, charge_id: str | None = None) -> None:
     # Un cobro real vence PAYMENT_GRACE segundos después que su QR, para que un pago hecho al final
     # no se muestre como "No completado" y el vendedor no pida un segundo pago.
@@ -507,20 +620,32 @@ def settle_due_charges(session: Session, is_mock: bool, *, user_id: UUID | None 
                 "completed_at": charge.mock_due_at,
                 "commission_saved_cents": saved_cents(charge.amount_cents),
             }
-        session.execute(update(Charge).where(Charge.id == charge.id, *conditions).values(**values))
+        updated = session.execute(update(Charge).where(Charge.id == charge.id, *conditions).values(**values))
+        if is_mock and updated.rowcount:
+            mark_credit_tab_paid(session, charge, charge.mock_due_at or time())
     if due_charges:
         session.commit()
 
 
-def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str, legacy_owner: UUID | None) -> None:
+def save_pey_payment(engine, event: PeyPaymentEvent | PeyPushPaymentEvent, webhook_id: str, legacy_owner: UUID | None) -> None:
     insert = insert_for(engine)
     with Session(engine) as session, session.begin():
-        charge = session.scalar(select(Charge).where(
-            Charge.pey_qr_id == event.codiQrId, Charge.payment_method == CODI, Charge.is_mock.is_(False),
-        ))
-        if charge is None:
-            # Pey may deliver the event before the QR returned by its API is recorded.
-            raise HTTPException(503, "No se encontró todavía el QR CoDi notificado.")
+        if isinstance(event, PeyPushPaymentEvent):
+            reference = int(event.numRef)
+            charge = session.scalar(select(Charge).where(
+                Charge.reference == reference,
+                Charge.payment_method == CODI_PUSH,
+                Charge.is_mock.is_(False),
+            ))
+            if charge is None:
+                raise HTTPException(503, "No se encontró todavía el cobro Push CoDi notificado.")
+        else:
+            charge = session.scalar(select(Charge).where(
+                Charge.pey_qr_id == event.codiQrId, Charge.payment_method == CODI, Charge.is_mock.is_(False),
+            ))
+            if charge is None:
+                # Pey may deliver the event before the QR returned by its API is recorded.
+                raise HTTPException(503, "No se encontró todavía el QR CoDi notificado.")
         amount_cents = int(event.amount * 100)
         if charge.amount_cents != amount_cents:
             raise HTTPException(409, "El monto recibido no coincide con el cobro.")
@@ -547,20 +672,31 @@ def save_pey_payment(engine, event: PeyPaymentEvent, webhook_id: str, legacy_own
             completed_at=event.datePaid,
             commission_saved_cents=saved_cents(amount_cents),
         ))
+        mark_credit_tab_paid(session, charge, event.datePaid)
         if not updated.rowcount:
-            LOGGER.warning("Un QR de PuntoCero recibió más de un pago. Revisa la tabla pey_payments para conciliar.")
+            LOGGER.warning("Un cobro CoDi de PuntoCero recibió más de un pago. Revisa la tabla pey_payments para conciliar.")
 
 
-def record_webhook_rejection(engine, webhook_id: str, event: PeyPaymentEvent | PeyBankEvent, reason: str) -> None:
-    payment = event if isinstance(event, PeyPaymentEvent) else None
+def record_webhook_rejection(
+    engine,
+    webhook_id: str,
+    event: PeyPaymentEvent | PeyPushPaymentEvent | PeyBankEvent,
+    reason: str,
+) -> None:
+    is_payment = isinstance(event, (PeyPaymentEvent, PeyPushPaymentEvent))
+    codi_ref = None
+    if isinstance(event, PeyPaymentEvent):
+        codi_ref = event.codiQrId
+    elif isinstance(event, PeyPushPaymentEvent):
+        codi_ref = f"pn:{event.numRef}"
     statement = insert_for(engine)(PeyWebhookRejection).values(
         webhook_id=webhook_id,
         event_type=event.type,
         reason=reason[:200],
-        codi_qr_id=payment.codiQrId if payment else None,
-        transaction_id=payment.transactionId if payment else None,
+        codi_qr_id=codi_ref,
+        transaction_id=event.transactionId if is_payment else None,
         bank_account_id=event.bankAccountId,
-        amount_cents=int(payment.amount * 100) if payment else None,
+        amount_cents=int(event.amount * 100) if is_payment else None,
         received_at=time(),
     ).on_conflict_do_nothing()
     with Session(engine) as session, session.begin():
@@ -742,10 +878,14 @@ def create_app(
     @_app.get("/salud")
     def health():
         with Session(engine) as session:
-            session.execute(select(Charge.payment_method, Charge.request_id, Charge.pey_bank_account_id).limit(1))
+            session.execute(select(
+                Charge.payment_method, Charge.request_id, Charge.pey_bank_account_id,
+                Charge.customer_phone_last4, Charge.credit_tab_id,
+            ).limit(1))
             session.execute(select(BankAccount.user_id).limit(1))
-            # Falla si falta la migración 20261127120000: el despliegue no debe sustituir a la versión anterior.
+            # Falla si falta la migración 20261127120000 o 20261206190000: el despliegue no sustituye producción.
             session.execute(select(PeyWebhookRejection.webhook_id).limit(1))
+            session.execute(select(CreditTab.id).limit(1))
         return {"status": "ok"}
 
     @_app.get("/service-worker.js")
@@ -871,36 +1011,51 @@ def create_app(
                 "qr_expired": (not charge.is_mock and charge.expires_at is not None and charge.expires_at <= time()),
             }
 
-    def find_codi_request(session: Session, payload: CodiChargeInput, user_id: UUID, concept: str) -> Charge | None:
-        if payload.request_id is None:
+    def find_codi_request(
+        session: Session,
+        request_id: UUID | None,
+        user_id: UUID,
+        method: str,
+        amount_cents: int,
+        concept: str,
+    ) -> Charge | None:
+        if request_id is None:
             return None
-        charge = session.scalar(select(Charge).where(Charge.user_id == user_id, Charge.request_id == payload.request_id))
+        charge = session.scalar(select(Charge).where(Charge.user_id == user_id, Charge.request_id == request_id))
         if charge is not None and (
-            charge.payment_method != CODI or charge.amount_cents != int(payload.amount * 100) or charge.concept != concept
+            charge.payment_method != method or charge.amount_cents != amount_cents or charge.concept != concept
         ):
             raise HTTPException(409, "Esta referencia ya se usó para un cobro con otros datos.")
         return charge
 
-    def record_charge(payload: CodiChargeInput, user_id: UUID, is_mock: bool) -> tuple[Charge, bool]:
+    def record_charge(
+        payload: CodiChargeInput,
+        user_id: UUID,
+        is_mock: bool,
+        *,
+        credit_tab_id: UUID | None = None,
+    ) -> tuple[Charge, bool]:
         now = time()
+        amount_cents = int(payload.amount * 100)
         concept = payload.concept.strip() or "Venta PuntoCero"
         public_token = uuid4().hex
         charge = Charge(
             id=uuid4().hex,
             user_id=user_id,
             public_token=public_token,
-            amount_cents=int(payload.amount * 100),
+            amount_cents=amount_cents,
             concept=concept,
             created_at=now,
             is_mock=is_mock,
             request_id=payload.request_id,
+            credit_tab_id=credit_tab_id,
             qr_data=f"PUNTOCERO:DEMO:{public_token}" if is_mock else None,
             mock_due_at=now + settings.mock_delay if is_mock else None,
             expires_at=None if is_mock else now + QR_DURATION,
         )
         try:
             with Session(engine, expire_on_commit=False) as session, session.begin():
-                existing = find_codi_request(session, payload, user_id, concept)
+                existing = find_codi_request(session, payload.request_id, user_id, CODI, amount_cents, concept)
                 if existing is not None:
                     return existing, False
                 if not is_mock:
@@ -912,14 +1067,83 @@ def create_app(
                 session.flush()
                 if charge.reference > 9_999_999:
                     raise HTTPException(503, "Se agotaron las referencias de cobro.")
+                if credit_tab_id is not None:
+                    session.execute(update(CreditTab).where(
+                        CreditTab.id == credit_tab_id, CreditTab.user_id == user_id, CreditTab.status == TAB_OPEN,
+                    ).values(last_charge_id=charge.id))
             return charge, True
         except IntegrityError:
             # Dos envíos simultáneos con el mismo request_id: gana el primero y el otro lo reutiliza.
             with Session(engine, expire_on_commit=False) as session:
-                existing = find_codi_request(session, payload, user_id, concept)
+                existing = find_codi_request(session, payload.request_id, user_id, CODI, amount_cents, concept)
             if existing is None:
                 raise
             return existing, False
+
+    def record_push_charge(
+        amount_cents: int,
+        phone_number: str,
+        concept: str,
+        request_id: UUID | None,
+        user_id: UUID,
+        is_mock: bool,
+        *,
+        credit_tab_id: UUID | None = None,
+    ) -> tuple[Charge, bool]:
+        now = time()
+        clean_concept = concept.strip()[:40] or "Cobro Push PuntoCero"
+        charge = Charge(
+            id=uuid4().hex,
+            user_id=user_id,
+            public_token=uuid4().hex,
+            amount_cents=amount_cents,
+            concept=clean_concept,
+            created_at=now,
+            is_mock=is_mock,
+            payment_method=CODI_PUSH,
+            request_id=request_id,
+            customer_phone_last4=phone_number[-4:],
+            credit_tab_id=credit_tab_id,
+            qr_data=None,
+            mock_due_at=now + settings.mock_delay if is_mock else None,
+            expires_at=None if is_mock else now + QR_DURATION,
+        )
+        try:
+            with Session(engine, expire_on_commit=False) as session, session.begin():
+                existing = find_codi_request(session, request_id, user_id, CODI_PUSH, amount_cents, clean_concept)
+                if existing is not None:
+                    return existing, False
+                if not is_mock:
+                    account = read_bank_account(session, user_id, False)
+                    if not has_active_bank_account(account):
+                        raise HTTPException(409, "Activa tu propia cuenta bancaria antes de enviar un CoDi Push real.")
+                    charge.pey_bank_account_id = account.pey_bank_account_id
+                session.add(charge)
+                session.flush()
+                if charge.reference > 9_999_999:
+                    raise HTTPException(503, "Se agotaron las referencias de cobro.")
+                if credit_tab_id is not None:
+                    session.execute(update(CreditTab).where(
+                        CreditTab.id == credit_tab_id, CreditTab.user_id == user_id, CreditTab.status == TAB_OPEN,
+                    ).values(last_charge_id=charge.id))
+            return charge, True
+        except IntegrityError:
+            with Session(engine, expire_on_commit=False) as session:
+                existing = find_codi_request(session, request_id, user_id, CODI_PUSH, amount_cents, clean_concept)
+            if existing is None:
+                raise
+            return existing, False
+
+    def store_push_result(charge: Charge, push: PeyPushResult | None) -> Charge:
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            stored = find_charge(session, charge.id, charge.user_id)
+            if push is None:
+                stored.status = FAILED
+            else:
+                if push.id:
+                    stored.pey_qr_id = push.id
+                stored.expires_at = time() + QR_DURATION
+            return stored
 
     def record_cash(payload: CashSaleInput, user_id: UUID) -> tuple[Charge, bool]:
         amount_cents = int(payload.amount * 100)
@@ -971,6 +1195,56 @@ def create_app(
                 stored.expires_at = time() + QR_DURATION
             return stored
 
+    async def dispatch_pey_qr(charge: Charge, request: Request) -> Charge:
+        try:
+            result = await request.app.state.pey.post(
+                PEY_URL,
+                headers={"Authorization": f"Bearer {settings.pey_api_key}"},
+                json={"amount": charge.amount_cents / 100, "concept": charge.concept,
+                      "expiration": QR_DURATION, "numRef": str(charge.reference),
+                      "bankAccountId": charge.pey_bank_account_id},
+            )
+            result.raise_for_status()
+            qr = PeyQR.model_validate(result.json())
+        except (httpx.HTTPError, ValueError):
+            await run_in_threadpool(store_provider_result, charge, None)
+            raise HTTPException(502, "Pey no pudo generar el QR. Intenta de nuevo.") from None
+        return await run_in_threadpool(store_provider_result, charge, qr)
+
+    async def dispatch_pey_push(charge: Charge, phone_number: str, request: Request) -> Charge:
+        try:
+            result = await request.app.state.pey.post(
+                PEY_PN_URL,
+                headers={"Authorization": f"Bearer {settings.pey_api_key}"},
+                json={
+                    "phoneNumber": phone_number,
+                    "amount": charge.amount_cents / 100,
+                    "concept": charge.concept,
+                    "expiration": QR_DURATION,
+                    "numRef": str(charge.reference),
+                    "bankAccountId": charge.pey_bank_account_id,
+                },
+            )
+        except httpx.HTTPError:
+            await run_in_threadpool(store_push_result, charge, None)
+            raise HTTPException(502, "Pey no pudo enviar la notificación CoDi. Intenta de nuevo.") from None
+        if result.status_code in {400, 422}:
+            await run_in_threadpool(store_push_result, charge, None)
+            raise HTTPException(
+                422,
+                "No se pudo enviar la notificación CoDi a ese celular. Verifica que tenga CoDi activo o cobra con QR.",
+            )
+        if result.status_code == 429:
+            await run_in_threadpool(store_push_result, charge, None)
+            raise HTTPException(429, "Pey está recibiendo demasiadas solicitudes. Intenta en un momento.")
+        try:
+            result.raise_for_status()
+            push = PeyPushResult.model_validate(result.json() if result.content else {})
+        except (httpx.HTTPError, ValueError):
+            await run_in_threadpool(store_push_result, charge, None)
+            raise HTTPException(502, "Pey no pudo confirmar el envío del CoDi Push. Intenta de nuevo.") from None
+        return await run_in_threadpool(store_push_result, charge, push)
+
     @_app.post("/api/charges", status_code=201)
     async def new_charge(payload: CodiChargeInput, request: Request, response: Response,
                          user: AuthUser = Depends(browser_auth.require_user)):
@@ -987,21 +1261,221 @@ def create_app(
                 raise HTTPException(409, "Este cobro todavía se está generando. Revisa Corte en unos segundos.")
             return payment_state(charge, request, settings)
         if not is_mock:
-            try:
-                result = await request.app.state.pey.post(
-                    PEY_URL,
-                    headers={"Authorization": f"Bearer {settings.pey_api_key}"},
-                    json={"amount": charge.amount_cents / 100, "concept": charge.concept,
-                          "expiration": QR_DURATION, "numRef": str(charge.reference),
-                          "bankAccountId": charge.pey_bank_account_id},
-                )
-                result.raise_for_status()
-                qr = PeyQR.model_validate(result.json())
-            except (httpx.HTTPError, ValueError):
-                await run_in_threadpool(store_provider_result, charge, None)
-                raise HTTPException(502, "Pey no pudo generar el QR. Intenta de nuevo.") from None
-            charge = await run_in_threadpool(store_provider_result, charge, qr)
+            charge = await dispatch_pey_qr(charge, request)
         return payment_state(charge, request, settings)
+
+    @_app.post("/api/charges/push", status_code=201)
+    async def new_push_charge(payload: PushChargeInput, request: Request, response: Response,
+                              user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        require_codi_enabled(mode)
+        check_sale_rate(user_id)
+        is_mock = mode == "DEMO"
+        amount_cents = int(payload.amount * 100)
+        phone_number = payload.phone_number
+        concept = payload.concept.strip() or "Cobro Push PuntoCero"
+        tab_id = payload.credit_tab_id
+        if tab_id is not None:
+            def load_open_tab() -> CreditTab:
+                with Session(engine) as session:
+                    tab = session.scalar(select(CreditTab).where(
+                        CreditTab.id == tab_id, CreditTab.user_id == user_id, CreditTab.is_mock == is_mock,
+                    ))
+                    if tab is None:
+                        raise HTTPException(404, "No encontramos esa cuenta en La Libretita.")
+                    if tab.status != TAB_OPEN:
+                        raise HTTPException(409, "Esa cuenta ya está liquidada o cancelada.")
+                    return tab
+            tab = await run_in_threadpool(load_open_tab)
+            amount_cents = tab.amount_cents
+            phone_number = tab.phone
+            concept = f"Libretita: {tab.customer_name}"[:40]
+        charge, created = await run_in_threadpool(
+            record_push_charge,
+            amount_cents,
+            phone_number,
+            concept,
+            payload.request_id,
+            user_id,
+            is_mock,
+            credit_tab_id=tab_id,
+        )
+        if not created:
+            response.status_code = 200
+            return payment_state(charge, request, settings)
+        if not is_mock:
+            charge = await dispatch_pey_push(charge, phone_number, request)
+        return payment_state(charge, request, settings)
+
+    def find_credit_tab(session: Session, tab_id: UUID, user_id: UUID, is_mock: bool) -> CreditTab:
+        tab = session.scalar(select(CreditTab).where(
+            CreditTab.id == tab_id, CreditTab.user_id == user_id, CreditTab.is_mock == is_mock,
+        ))
+        if tab is None:
+            raise HTTPException(404, "No encontramos esa cuenta en La Libretita.")
+        return tab
+
+    @_app.get("/api/credit-tabs")
+    def list_credit_tabs(user: AuthUser = Depends(browser_auth.require_user)):
+        user_id = UUID(str(user.id))
+        is_mock = codi_mode_for(user_id) == "DEMO"
+        with Session(engine) as session:
+            settle_due_charges(session, True, user_id=user_id)
+            settle_due_charges(session, False, user_id=user_id)
+            tabs = list(session.scalars(select(CreditTab).where(
+                CreditTab.user_id == user_id,
+                CreditTab.is_mock == is_mock,
+                CreditTab.status != TAB_CANCELED,
+            ).order_by(CreditTab.created_at.desc())).all())
+        open_tabs = [tab for tab in tabs if tab.status == TAB_OPEN]
+        paid_tabs = [tab for tab in tabs if tab.status == TAB_PAID][:20]
+        return {
+            "open_total": sum(tab.amount_cents for tab in open_tabs) / 100,
+            "open_count": len(open_tabs),
+            "is_mock": is_mock,
+            "tabs": [credit_tab_state(tab) for tab in open_tabs + paid_tabs],
+        }
+
+    @_app.post("/api/credit-tabs", status_code=201)
+    def create_credit_tab(payload: CreditTabInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        check_sale_rate(user_id)
+        is_mock = codi_mode_for(user_id) == "DEMO"
+        tab = CreditTab(
+            id=uuid4(),
+            user_id=user_id,
+            customer_name=payload.customer_name,
+            phone=payload.phone,
+            concept=payload.concept.strip() or "Fiado PuntoCero",
+            amount_cents=int(payload.amount * 100),
+            status=TAB_OPEN,
+            created_at=time(),
+            is_mock=is_mock,
+        )
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            session.add(tab)
+        return {"tab": credit_tab_state(tab)}
+
+    @_app.post("/api/credit-tabs/{tab_id}/charge-push", status_code=201)
+    async def charge_credit_tab_push(tab_id: UUID, payload: TabChargeInput, request: Request, response: Response,
+                                     user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        require_codi_enabled(mode)
+        check_sale_rate(user_id)
+        is_mock = mode == "DEMO"
+
+        def load_tab() -> CreditTab:
+            with Session(engine) as session:
+                tab = find_credit_tab(session, tab_id, user_id, is_mock)
+                if tab.status != TAB_OPEN:
+                    raise HTTPException(409, "Esta cuenta ya está liquidada o cancelada.")
+                return tab
+
+        tab = await run_in_threadpool(load_tab)
+        concept = f"Libretita: {tab.customer_name}"[:40]
+        charge, created = await run_in_threadpool(
+            record_push_charge,
+            tab.amount_cents,
+            tab.phone,
+            concept,
+            payload.request_id,
+            user_id,
+            is_mock,
+            credit_tab_id=tab.id,
+        )
+        if not created:
+            response.status_code = 200
+            return payment_state(charge, request, settings)
+        if not is_mock:
+            charge = await dispatch_pey_push(charge, tab.phone, request)
+        return payment_state(charge, request, settings)
+
+    @_app.post("/api/credit-tabs/{tab_id}/charge-qr", status_code=201)
+    async def charge_credit_tab_qr(tab_id: UUID, payload: TabChargeInput, request: Request, response: Response,
+                                   user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        require_codi_enabled(mode)
+        check_sale_rate(user_id)
+        is_mock = mode == "DEMO"
+
+        def load_tab() -> CreditTab:
+            with Session(engine) as session:
+                tab = find_credit_tab(session, tab_id, user_id, is_mock)
+                if tab.status != TAB_OPEN:
+                    raise HTTPException(409, "Esta cuenta ya está liquidada o cancelada.")
+                return tab
+
+        tab = await run_in_threadpool(load_tab)
+        qr_payload = CodiChargeInput(
+            amount=(Decimal(tab.amount_cents) / Decimal(100)).quantize(Decimal("0.01")),
+            concept=f"Libretita: {tab.customer_name}"[:40],
+            request_id=payload.request_id,
+        )
+        charge, created = await run_in_threadpool(
+            record_charge, qr_payload, user_id, is_mock, credit_tab_id=tab.id,
+        )
+        if not created:
+            response.status_code = 200
+            if not charge.is_mock and charge.status == PENDING and charge.pey_qr_id is None:
+                raise HTTPException(409, "Este cobro todavía se está generando. Revisa Corte en unos segundos.")
+            return payment_state(charge, request, settings)
+        if not is_mock:
+            charge = await dispatch_pey_qr(charge, request)
+        return payment_state(charge, request, settings)
+
+    @_app.post("/api/credit-tabs/{tab_id}/pay-cash", status_code=201)
+    def pay_credit_tab_cash(tab_id: UUID, payload: TabCashInput, request: Request, response: Response,
+                            user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        check_sale_rate(user_id)
+        is_mock = codi_mode_for(user_id) == "DEMO"
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            tab = find_credit_tab(session, tab_id, user_id, is_mock)
+            lookup = select(Charge).where(Charge.user_id == user_id, Charge.request_id == payload.request_id)
+            existing = session.scalar(lookup)
+            if existing is not None:
+                if existing.payment_method != CASH or existing.credit_tab_id != tab.id:
+                    raise HTTPException(409, "Esta referencia ya se usó para otra venta.")
+                response.status_code = 200
+                return {"tab": credit_tab_state(tab), "charge": payment_state(existing, request, settings)}
+            if tab.status != TAB_OPEN:
+                raise HTTPException(409, "Esta cuenta ya está liquidada o cancelada.")
+            now = time()
+            concept = f"Libretita: {tab.customer_name}"[:40]
+            statement = insert_for(engine)(Charge).values(
+                id=uuid4().hex, public_token=uuid4().hex, user_id=user_id,
+                request_id=payload.request_id, payment_method=CASH, is_mock=False,
+                amount_cents=tab.amount_cents, concept=concept, status=COMPLETED,
+                commission_saved_cents=0, created_at=now, completed_at=now,
+                credit_tab_id=tab.id,
+            )
+            created_charge = session.scalar(statement.returning(Charge))
+            if created_charge is None or created_charge.reference > 9_999_999:
+                raise HTTPException(503, "No pudimos registrar el pago en efectivo.")
+            tab.status = TAB_PAID
+            tab.last_charge_id = created_charge.id
+            tab.paid_at = now
+            return {"tab": credit_tab_state(tab), "charge": payment_state(created_charge, request, settings)}
+
+    @_app.post("/api/credit-tabs/{tab_id}/cancel")
+    def cancel_credit_tab(tab_id: UUID, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
+        check_pos_post(request)
+        user_id = UUID(str(user.id))
+        is_mock = codi_mode_for(user_id) == "DEMO"
+        with Session(engine, expire_on_commit=False) as session, session.begin():
+            tab = find_credit_tab(session, tab_id, user_id, is_mock)
+            if tab.status != TAB_OPEN:
+                raise HTTPException(409, "Solo se pueden cancelar cuentas pendientes.")
+            tab.status = TAB_CANCELED
+            return {"tab": credit_tab_state(tab)}
 
     @_app.get("/api/charges/{charge_id}")
     def status(charge_id: str, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
@@ -1010,7 +1484,7 @@ def create_app(
     def cancel(charge_id: str, request: Request, user_id: UUID) -> dict:
         with Session(engine, expire_on_commit=False) as session, session.begin():
             charge = find_charge(session, charge_id, user_id)
-            if charge.payment_method != CODI:
+            if charge.payment_method not in (CODI, CODI_PUSH):
                 raise HTTPException(409, "Las ventas en efectivo no se cancelan desde aquí.")
             session.execute(update(Charge).where(
                 Charge.id == charge.id, Charge.user_id == user_id, Charge.status == PENDING,
@@ -1095,6 +1569,8 @@ def create_app(
                 event = PeyBankEvent.model_validate(payload)
             elif event_type == "codi.qr.payment_received":
                 event = PeyPaymentEvent.model_validate(payload)
+            elif event_type == "codi.pn.payment_received":
+                event = PeyPushPaymentEvent.model_validate(payload)
             else:
                 return {"status": "ignored"}
         except ValueError:

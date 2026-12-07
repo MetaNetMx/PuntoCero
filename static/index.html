@@ -68,8 +68,9 @@
   <main class="shell dashboard" id="merchant-view" hidden>
     <nav class="merchant-nav" id="merchant-nav" aria-label="Navegación de PuntoCero">
       <button type="button" data-section="cobrar" aria-current="page" aria-controls="cobrar">Caja</button>
+      <button type="button" data-section="libretita" aria-controls="libretita">Libretita <span class="nav-badge" id="tab-badge" hidden>0</span></button>
       <button type="button" data-section="ventas" aria-controls="ventas">Corte</button>
-      <button type="button" data-section="banco" aria-controls="banco">Activar cobros</button>
+      <button type="button" data-section="banco" aria-controls="banco">Activar</button>
     </nav>
 
     <section id="cobrar" aria-labelledby="charge-title" class="charge-panel">
@@ -112,6 +113,10 @@
           <button class="button button-secondary" id="submit-cash" type="button" disabled>Efectivo</button>
           <button class="button button-primary" id="submit-charge" type="submit" aria-describedby="qr-policy" disabled>QR CoDi</button>
         </div>
+        <div class="charge-secondary-actions">
+          <button class="button button-subtle" id="open-push-dialog" type="button" disabled>Cobrar a celular (Push)</button>
+          <button class="button button-subtle" id="open-tab-from-charge" type="button" disabled>Fiar en Libretita</button>
+        </div>
         <div class="qr-policy" id="qr-policy" hidden>
           <span id="qr-hint"></span>
           <button class="text-button" id="qr-open-bank" type="button" hidden>Ver activación</button>
@@ -122,6 +127,53 @@
           <input id="concept" name="concept" class="concept" type="text" maxlength="40" placeholder="Ej. Pedido de mostrador" autocomplete="off">
         </details>
       </form>
+    </section>
+
+    <section id="libretita" aria-labelledby="tabs-title" class="tabs-panel" hidden>
+      <div class="section-heading sales-heading">
+        <h2 id="tabs-title" tabindex="-1">La Libretita</h2>
+        <span class="tabs-open-pill" id="tabs-open-total">Por cobrar: $0.00</span>
+      </div>
+      <p class="tabs-subtitle">Anota tus fiados con el celular del cliente y cóbralos en un toque con CoDi Push o WhatsApp.</p>
+
+      <form id="credit-tab-form" class="tab-form" autocomplete="off">
+        <div class="tab-form-grid">
+          <div class="auth-field">
+            <label for="tab-customer">Cliente</label>
+            <input id="tab-customer" name="customer_name" minlength="1" maxlength="60" placeholder="Ej. Doña Lupita" required>
+          </div>
+          <div class="auth-field">
+            <label for="tab-phone">Celular (10 dígitos)</label>
+            <input id="tab-phone" name="phone" type="tel" inputmode="numeric" maxlength="16" placeholder="33 1234 5678" required>
+          </div>
+        </div>
+        <div class="tab-form-grid">
+          <div class="auth-field">
+            <label for="tab-amount">Monto (MXN)</label>
+            <input id="tab-amount" name="amount" type="text" inputmode="decimal" placeholder="150.00" required>
+          </div>
+          <div class="auth-field">
+            <label for="tab-concept">Nota (opcional)</label>
+            <input id="tab-concept" name="concept" maxlength="40" placeholder="Ej. Fruta de la semana">
+          </div>
+        </div>
+        <p id="tab-message" class="feedback" role="status" hidden></p>
+        <button type="submit" class="button button-primary" id="tab-submit">Anotar fiado</button>
+      </form>
+
+      <div class="activity">
+        <div class="activity-header">
+          <h3>Por cobrar</h3>
+          <button type="button" class="text-button" id="refresh-tabs">Actualizar</button>
+        </div>
+        <p class="activity-message" id="tabs-status" role="status">Cargando cuentas…</p>
+        <ul class="credit-tabs-list" id="open-tabs-list" aria-label="Cuentas pendientes de cobro" hidden></ul>
+      </div>
+
+      <details class="concept-details paid-tabs-details" id="paid-tabs-details" hidden>
+        <summary id="paid-tabs-summary">Cuentas liquidadas</summary>
+        <ul class="credit-tabs-list" id="paid-tabs-list" aria-label="Cuentas liquidadas"></ul>
+      </details>
     </section>
 
     <section id="ventas" aria-labelledby="sales-title" class="sales-panel" hidden>
@@ -140,7 +192,7 @@
           <dd id="total-cash">—</dd>
         </div>
         <div class="summary-item">
-          <dt>QR CoDi</dt>
+          <dt>CoDi (QR y Push)</dt>
           <dd id="total-codi">—</dd>
         </div>
         <div class="summary-item summary-saved">
@@ -228,6 +280,23 @@
       </div>
       <button class="button button-primary" id="finish-payment" type="button" hidden>Nuevo cobro</button>
       <button class="text-button" id="cancel-payment" type="button" hidden>Cancelar este cobro</button>
+    </div>
+  </dialog>
+
+  <dialog id="push-dialog" aria-labelledby="push-dialog-title">
+    <div class="dialog-body push-dialog-body">
+      <button type="button" class="dialog-close text-button" id="close-push-dialog" aria-label="Cerrar cobro a celular">×</button>
+      <h2 id="push-dialog-title" tabindex="-1">Cobrar a celular</h2>
+      <p id="push-dialog-amount" class="payment-amount"></p>
+      <p class="payment-description">El cliente recibirá la notificación de cobro CoDi directo en la app de su banco.</p>
+      <form id="push-form" class="push-form" autocomplete="off">
+        <div class="auth-field">
+          <label for="push-phone">Celular del cliente (10 dígitos)</label>
+          <input id="push-phone" name="phone_number" type="tel" inputmode="numeric" maxlength="16" placeholder="33 1234 5678" required>
+        </div>
+        <p id="push-error" class="feedback error" role="alert" hidden></p>
+        <button type="submit" class="button button-primary" id="submit-push">Enviar notificación CoDi</button>
+      </form>
     </div>
   </dialog>
 </body>

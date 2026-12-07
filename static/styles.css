@@ -154,8 +154,21 @@ button:disabled { cursor: default; }
 }
 .merchant-nav {
   display: grid;
-  grid-template-columns: 1fr 1fr 1.35fr;
+  grid-template-columns: 0.85fr 1.25fr 0.85fr 1.05fr;
   gap: 5px;
+}
+.nav-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  margin-inline-start: 3px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--lime);
+  font-size: .75rem;
+  font-weight: 760;
 }
 .merchant-nav button {
   min-height: 48px;
@@ -173,7 +186,7 @@ button:disabled { cursor: default; }
   background: #fffefa;
   color: var(--brand);
 }
-.charge-panel, .sales-panel, .bank-panel {
+.charge-panel, .sales-panel, .bank-panel, .tabs-panel {
   min-width: 0;
   scroll-margin-block-start: 12px;
   padding: clamp(14px, 3vw, 24px);
@@ -492,3 +505,95 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
 .payment-share .text-button { margin-block-start: 2px; }
 #cancel-payment { margin-block-start: 8px; color: #8e2524; }
 .activity-actions { display: flex; gap: 4px; }
+
+/* M2: CoDi Push y La Libretita (Fiado Digital) */
+.charge-secondary-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-block-start: 8px;
+}
+.button-subtle {
+  min-height: 48px;
+  font-size: .88rem;
+  font-weight: 680;
+  border-color: var(--outline);
+  background: #f6f7f0;
+  color: var(--text);
+}
+.button-subtle:hover:not(:disabled) { background: #eaf0e3; }
+.button-subtle:disabled { opacity: .55; }
+.tabs-open-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #edf3dc;
+  color: var(--brand);
+  font-size: .84rem;
+  font-weight: 720;
+  white-space: nowrap;
+}
+.tabs-subtitle {
+  margin-block-end: 14px;
+  color: var(--muted);
+  font-size: .9rem;
+}
+.tab-form {
+  padding: 14px;
+  border: 1px solid var(--outline);
+  border-radius: 16px;
+  background: #f6f7f0;
+}
+.tab-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 10px;
+}
+@media (max-width: 460px) {
+  .tab-form-grid { grid-template-columns: 1fr; }
+}
+.tab-form .button { width: 100%; margin-block-start: 6px; }
+.credit-tabs-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 10px;
+}
+.tab-card {
+  display: grid;
+  gap: 10px;
+  padding: 13px;
+  border: 1px solid var(--outline);
+  border-radius: 14px;
+  background: #fff;
+}
+.tab-card[data-status="PAID"] { background: #f4f9ec; }
+.tab-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+.tab-card-title { font-weight: 730; font-size: 1rem; overflow-wrap: anywhere; }
+.tab-card-amount { font-weight: 780; font-size: 1.08rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tab-card-meta { color: var(--muted); font-size: .85rem; }
+.tab-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tab-card-actions .button {
+  min-height: 44px;
+  padding: 6px 11px;
+  font-size: .86rem;
+  flex: 1 1 auto;
+}
+.tab-card-actions .text-button {
+  min-height: 44px;
+  font-size: .84rem;
+  color: #8e2524;
+}
+.paid-tabs-details { margin-block-start: 14px; }
+.push-dialog-body { text-align: left; justify-items: stretch; }
+.push-dialog-body h2, .push-dialog-body .payment-amount, .push-dialog-body .payment-description { text-align: center; }
+.push-form { margin-block-start: 14px; width: 100%; }

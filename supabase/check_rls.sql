@@ -54,7 +54,11 @@ begin
        or has_any_column_privilege('public.pey_payments', 'SELECT')
        or has_any_column_privilege('public.bank_accounts', 'SELECT')
        or has_any_column_privilege('public.bank_accounts', 'INSERT')
-       or has_any_column_privilege('public.pey_webhook_rejections', 'SELECT') then
+       or has_any_column_privilege('public.pey_webhook_rejections', 'SELECT')
+       or has_any_column_privilege('public.credit_tabs', 'SELECT')
+       or has_any_column_privilege('public.credit_tabs', 'INSERT')
+       or has_column_privilege('public.transactions', 'customer_phone_last4', 'SELECT')
+       or has_column_privilege('public.transactions', 'credit_tab_id', 'SELECT') then
         raise exception 'El rol authenticated tiene permisos innecesarios';
     end if;
 end;
@@ -69,7 +73,8 @@ begin
        or has_any_column_privilege('public.transactions', 'SELECT')
        or has_any_column_privilege('public.pey_payments', 'SELECT')
        or has_any_column_privilege('public.bank_accounts', 'SELECT')
-       or has_any_column_privilege('public.pey_webhook_rejections', 'SELECT') then
+       or has_any_column_privilege('public.pey_webhook_rejections', 'SELECT')
+       or has_any_column_privilege('public.credit_tabs', 'SELECT') then
         raise exception 'El rol anon obtuvo acceso a datos del mostrador';
     end if;
 end;
@@ -91,6 +96,11 @@ begin
        or has_column_privilege('puntocero_backend', 'public.bank_accounts', 'user_id', 'UPDATE')
        or not has_table_privilege('puntocero_backend', 'public.pey_webhook_rejections', 'INSERT')
        or has_table_privilege('puntocero_backend', 'public.pey_webhook_rejections', 'UPDATE')
+       or not has_table_privilege('puntocero_backend', 'public.credit_tabs', 'SELECT')
+       or not has_table_privilege('puntocero_backend', 'public.credit_tabs', 'INSERT')
+       or not has_column_privilege('puntocero_backend', 'public.credit_tabs', 'status', 'UPDATE')
+       or has_column_privilege('puntocero_backend', 'public.credit_tabs', 'user_id', 'UPDATE')
+       or has_column_privilege('puntocero_backend', 'public.credit_tabs', 'amount_cents', 'UPDATE')
        or not has_column_privilege('supabase_auth_admin', 'public.profiles', 'display_name', 'INSERT') then
         raise exception 'Los permisos de los roles internos no coinciden con el contrato';
     end if;

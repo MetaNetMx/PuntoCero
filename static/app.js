@@ -6,6 +6,11 @@ const amountOutput = byId("amount");
 const chargeError = byId("charge-error");
 const submitButton = byId("submit-charge");
 const cashButton = byId("submit-cash");
+const openPushButton = byId("open-push-dialog");
+const openTabFromChargeButton = byId("open-tab-from-charge");
+const pushDialog = byId("push-dialog");
+const pushForm = byId("push-form");
+const creditTabForm = byId("credit-tab-form");
 const amountControls = form.querySelectorAll("[data-key], [data-add], #concept");
 const paymentDialog = byId("payment-dialog");
 const paymentTitle = byId("payment-title");
@@ -62,6 +67,9 @@ let bankBusy = false;
 let bankNeedsCheck = false;
 let spokenChargeId = null;
 let historyRequest = 0;
+let tabsRequest = 0;
+let tabsBusy = false;
+let creditTabsData = null;
 let activeUser = null;
 let sessionVersion = 0;
 let authMode = "login";
@@ -89,6 +97,9 @@ function updateChargeButton() {
   submitButton.disabled = !activeUser || submitting || Boolean(cashAttempt) ||
     (currentCharge ? showingCash : !validAmount || codiConfig?.codi_available !== true);
   cashButton.disabled = !activeUser || submitting || (currentCharge ? !showingCash : !validAmount);
+  openPushButton.disabled = !activeUser || submitting || Boolean(cashAttempt || currentCharge) ||
+    !validAmount || codiConfig?.codi_available !== true;
+  openTabFromChargeButton.disabled = !activeUser || submitting || Boolean(cashAttempt || currentCharge) || !validAmount;
   const locked = !activeUser || submitting || Boolean(currentCharge || cashAttempt);
   for (const control of amountControls) control.disabled = locked;
   byId("discard-cash").hidden = !cashAttempt || submitting || Boolean(currentCharge);
@@ -169,6 +180,12 @@ async function getJSON(path, { timeout = 10000, ...options } = {}) {
     }
     const error = new Error("La solicitud no se completó");
     error.status = response.status;
+    try {
+      const payload = await response.json();
+      if (typeof payload?.detail === "string") error.detail = payload.detail;
+    } catch {
+      // Sin cuerpo JSON legible.
+    }
     throw error;
   }
   return response.json();
@@ -209,6 +226,7 @@ async function readMode() {
   renderQrPolicy();
   renderBankAccount();
   updateChargeButton();
+  if (creditTabsData) renderCreditTabs(creditTabsData);
 }
 
 function renderQrPolicy() {
@@ -289,10 +307,11 @@ function startCountdown() {
 
 function renderPayment(charge) {
   const isCash = charge.payment_method === "CASH";
+  const isPush = charge.payment_method === "CODI_PUSH";
   const isPending = charge.status === "PENDING";
   const isPaid = charge.status === "COMPLETED";
   const expired = isPending && qrIsExpired(charge);
-  const showQr = isPending && !expired;
+  const showQr = isPending && !expired && !isPush;
   const qrPath = chargePath(charge.id) + "/qr";
   const paymentLink = byId("payment-link");
   const paymentURL = visiblePaymentURL(charge.payment_url);
@@ -300,19 +319,28 @@ function renderPayment(charge) {
   paymentDialog.dataset.status = charge.status;
   paymentDialog.dataset.expired = String(expired);
   paymentTitle.textContent = isPaid
-    ? isCash ? "Efectivo registrado" : charge.is_mock ? "QR de prueba registrado" : "¡Cobro recibido!"
+    ? isCash ? "Efectivo registrado" : charge.is_mock ? "Cobro de prueba registrado" : "¡Cobro recibido!"
     : isPending
-      ? expired ? "QR vencido" : charge.is_mock ? "QR de demostración" : "Escanear QR"
+      ? expired
+        ? (isPush ? "Notificación vencida" : "QR vencido")
+        : isPush
+          ? (charge.is_mock ? "CoDi Push de prueba" : "Notificación enviada")
+          : (charge.is_mock ? "QR de demostración" : "Escanear QR")
       : "Cobro no completado";
   byId("payment-amount").textContent = money.format(charge.amount) + " MXN";
-  byId("payment-reference").textContent = "Referencia " + charge.reference;
+  byId("payment-reference").textContent = "Referencia " + charge.reference +
+    (isPush && charge.customer_phone_last4 ? " · Cel. ••••" + charge.customer_phone_last4 : "");
   const description = byId("payment-description");
   if (!isPending) {
     description.textContent = finishMessage(charge);
   } else if (expired) {
     description.textContent = "Si el cliente ya autorizó el pago, espera unos segundos: se confirmará aquí.";
   } else if (charge.is_mock) {
-    description.textContent = "La simulación se confirma en unos 3 segundos.";
+    description.textContent = isPush
+      ? "La notificación CoDi Push de prueba se confirma en unos 3 segundos."
+      : "La simulación se confirma en unos 3 segundos.";
+  } else if (isPush) {
+    description.textContent = "El cliente recibió la notificación CoDi en la app de su banco. Cuando apruebe, se confirmará aquí.";
   } else {
     description.textContent = "Escanea desde una app bancaria compatible con CoDi.";
   }
@@ -427,6 +455,7 @@ function updateCurrentCharge(updatedCharge) {
     }
     if (paymentDialog.open) paymentTitle.focus();
     refreshSales();
+    if (updatedCharge.credit_tab_id) refreshCreditTabs();
   }
 }
 
@@ -543,7 +572,11 @@ function renderTransactions(transactions) {
     time.className = "transaction-time";
     const happenedAt = new Date(transaction.completed_at || transaction.created_at);
     const method = transaction.payment_method === "CASH"
-      ? "Efectivo" : transaction.is_mock ? "QR demo" : "QR CoDi";
+      ? "Efectivo"
+      : transaction.payment_method === "CODI_PUSH"
+        ? (transaction.is_mock ? "Push demo" : "CoDi Push") +
+          (transaction.customer_phone_last4 ? " ••••" + transaction.customer_phone_last4 : "")
+        : transaction.is_mock ? "QR demo" : "QR CoDi";
     const details = [method];
     if (!Number.isNaN(happenedAt.getTime())) details.push(timeFormat.format(happenedAt));
     if (transaction.reference) details.push("Ref. " + transaction.reference);
@@ -705,6 +738,337 @@ function nextCharge() {
   form.querySelector(".keypad button").focus({ preventScroll: true });
 }
 
+function cleanMxPhone(value) {
+  let digits = String(value || "").replace(/\D/g, "");
+  if (digits.length === 12 && digits.startsWith("52")) digits = digits.slice(2);
+  return digits;
+}
+
+function showPushError(message = "") {
+  const el = byId("push-error");
+  el.textContent = message;
+  el.hidden = !message;
+}
+
+function openPushModal() {
+  if (!activeUser || submitting || currentCharge || codiConfig?.codi_available !== true) return;
+  const cents = centsFromInput(amountInput);
+  if (cents < 100) return;
+  pushForm.reset();
+  showPushError();
+  byId("push-dialog-amount").textContent = money.format(cents / 100) + " MXN";
+  if (!pushDialog.open) pushDialog.showModal();
+  byId("push-phone").focus();
+}
+
+async function submitDirectPush(event) {
+  event.preventDefault();
+  if (!activeUser || submitting) return;
+  const cents = centsFromInput(amountInput);
+  if (cents < 100) return;
+  const phone = cleanMxPhone(byId("push-phone").value);
+  if (!/^\d{10}$/.test(phone)) {
+    showPushError("Ingresa un número celular válido de 10 dígitos.");
+    byId("push-phone").focus();
+    return;
+  }
+  const submitPushButton = byId("submit-push");
+  submitting = true;
+  submitPushButton.disabled = true;
+  submitPushButton.textContent = "Enviando notificación…";
+  showPushError();
+  updateChargeButton();
+  const version = sessionVersion;
+  try {
+    const charge = await postJSON("/api/charges/push", {
+      amount: cents / 100,
+      phone_number: phone,
+      concept: byId("concept").value.trim(),
+      request_id: cashRequestId(),
+    }, { timeout: 25000 });
+    if (version !== sessionVersion) return;
+    if (pushDialog.open) pushDialog.close();
+    currentCharge = charge;
+    openPayment();
+    if (charge.status === "PENDING") {
+      watchCharge(charge.id);
+      startCountdown();
+    }
+    if (charge.status === "COMPLETED") announcePayment(charge);
+    refreshSales();
+  } catch (error) {
+    if (version !== sessionVersion) return;
+    showPushError(error.detail || "No se pudo enviar la notificación CoDi. Intenta de nuevo o cobra con QR.");
+  } finally {
+    if (version === sessionVersion) {
+      submitting = false;
+      submitPushButton.disabled = false;
+      submitPushButton.textContent = "Enviar notificación CoDi";
+      updateChargeButton();
+    }
+  }
+}
+
+function showTabMessage(message = "", error = false) {
+  const el = byId("tab-message");
+  el.textContent = message;
+  el.hidden = !message;
+  el.classList.toggle("error", error);
+}
+
+function openTabFromCaja() {
+  if (!activeUser || submitting || currentCharge) return;
+  const cents = centsFromInput(amountInput);
+  if (cents < 100) return;
+  byId("tab-amount").value = (cents / 100).toFixed(2);
+  byId("tab-concept").value = byId("concept").value.trim();
+  showTabMessage();
+  selectSection("libretita");
+  byId("tab-customer").focus();
+}
+
+function renderCreditTabs(data) {
+  const openList = byId("open-tabs-list");
+  const paidList = byId("paid-tabs-list");
+  const paidDetails = byId("paid-tabs-details");
+  const statusEl = byId("tabs-status");
+  const badge = byId("tab-badge");
+  const openTabs = (data.tabs || []).filter((tab) => tab.status === "OPEN");
+  const paidTabs = (data.tabs || []).filter((tab) => tab.status === "PAID");
+
+  byId("tabs-open-total").textContent = "Por cobrar: " + money.format(data.open_total || 0);
+  badge.textContent = String(openTabs.length);
+  badge.hidden = openTabs.length === 0;
+
+  const canCodi = codiConfig?.codi_available === true;
+  const openFrag = document.createDocumentFragment();
+  for (const tab of openTabs) {
+    const li = document.createElement("li");
+    li.className = "tab-card";
+    li.dataset.status = tab.status;
+
+    const top = document.createElement("div");
+    top.className = "tab-card-top";
+    const title = document.createElement("span");
+    title.className = "tab-card-title";
+    title.textContent = tab.customer_name;
+    const amt = document.createElement("span");
+    amt.className = "tab-card-amount";
+    amt.textContent = money.format(tab.amount);
+    top.append(title, amt);
+
+    const meta = document.createElement("span");
+    meta.className = "tab-card-meta";
+    const createdAt = new Date(tab.created_at);
+    const metaParts = ["Cel. ••••" + tab.phone_last4];
+    if (tab.concept) metaParts.push(tab.concept);
+    if (!Number.isNaN(createdAt.getTime())) metaParts.push(businessDateFormat.format(createdAt));
+    meta.textContent = metaParts.join(" · ");
+
+    const actions = document.createElement("div");
+    actions.className = "tab-card-actions";
+
+    const pushBtn = document.createElement("button");
+    pushBtn.type = "button";
+    pushBtn.className = "button button-primary";
+    pushBtn.textContent = data.is_mock ? "Push demo" : "Cobrar Push";
+    pushBtn.disabled = tabsBusy || !canCodi;
+    pushBtn.addEventListener("click", () => chargeCreditTab(tab, "push"));
+
+    const qrBtn = document.createElement("button");
+    qrBtn.type = "button";
+    qrBtn.className = "button button-secondary";
+    qrBtn.textContent = "QR / WhatsApp";
+    qrBtn.disabled = tabsBusy || !canCodi;
+    qrBtn.addEventListener("click", () => chargeCreditTab(tab, "qr"));
+
+    const cashBtn = document.createElement("button");
+    cashBtn.type = "button";
+    cashBtn.className = "button button-subtle";
+    cashBtn.textContent = "Efectivo";
+    cashBtn.disabled = tabsBusy;
+    cashBtn.addEventListener("click", () => payCreditTabCash(tab));
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "text-button";
+    cancelBtn.textContent = "Anular";
+    cancelBtn.disabled = tabsBusy;
+    cancelBtn.addEventListener("click", () => cancelCreditTab(tab));
+
+    actions.append(pushBtn, qrBtn, cashBtn, cancelBtn);
+    li.append(top, meta, actions);
+    openFrag.append(li);
+  }
+  openList.replaceChildren(openFrag);
+  openList.hidden = openTabs.length === 0;
+  statusEl.hidden = openTabs.length > 0;
+  statusEl.textContent = "No tienes cuentas fiadas pendientes.";
+
+  const paidFrag = document.createDocumentFragment();
+  for (const tab of paidTabs) {
+    const li = document.createElement("li");
+    li.className = "tab-card";
+    li.dataset.status = "PAID";
+    const top = document.createElement("div");
+    top.className = "tab-card-top";
+    const title = document.createElement("span");
+    title.className = "tab-card-title";
+    title.textContent = tab.customer_name + " ✓";
+    const amt = document.createElement("span");
+    amt.className = "tab-card-amount";
+    amt.textContent = money.format(tab.amount);
+    top.append(title, amt);
+    const meta = document.createElement("span");
+    meta.className = "tab-card-meta";
+    meta.textContent = "Pagado · Cel. ••••" + tab.phone_last4 + (tab.concept ? " · " + tab.concept : "");
+    li.append(top, meta);
+    paidFrag.append(li);
+  }
+  paidList.replaceChildren(paidFrag);
+  paidDetails.hidden = paidTabs.length === 0;
+  byId("paid-tabs-summary").textContent = "Cuentas liquidadas (" + paidTabs.length + ")";
+}
+
+async function refreshCreditTabs() {
+  if (!activeUser) return;
+  const request = ++tabsRequest;
+  const refreshBtn = byId("refresh-tabs");
+  refreshBtn.disabled = true;
+  try {
+    const data = await getJSON("/api/credit-tabs");
+    if (request !== tabsRequest) return;
+    creditTabsData = data;
+    renderCreditTabs(data);
+  } catch {
+    if (request !== tabsRequest) return;
+    const statusEl = byId("tabs-status");
+    statusEl.hidden = false;
+    statusEl.textContent = "No se pudo cargar La Libretita. Intenta actualizar.";
+  } finally {
+    if (request === tabsRequest) refreshBtn.disabled = false;
+  }
+}
+
+async function createCreditTab(event) {
+  event.preventDefault();
+  if (!activeUser || tabsBusy) return;
+  const customer = byId("tab-customer").value.trim();
+  const phone = cleanMxPhone(byId("tab-phone").value);
+  const rawAmount = byId("tab-amount").value.trim().replace(",", ".");
+  const amount = Number(rawAmount);
+  const concept = byId("tab-concept").value.trim();
+
+  if (!customer) {
+    showTabMessage("Escribe el nombre del cliente.", true);
+    byId("tab-customer").focus();
+    return;
+  }
+  if (!/^\d{10}$/.test(phone)) {
+    showTabMessage("Ingresa un número celular válido de 10 dígitos.", true);
+    byId("tab-phone").focus();
+    return;
+  }
+  if (!Number.isFinite(amount) || amount < 1 || amount > 999999.99) {
+    showTabMessage("Ingresa un monto válido de al menos $1.00.", true);
+    byId("tab-amount").focus();
+    return;
+  }
+
+  tabsBusy = true;
+  const submitBtn = byId("tab-submit");
+  submitBtn.disabled = true;
+  submitBtn.textContent = "Guardando…";
+  showTabMessage();
+  try {
+    await postJSON("/api/credit-tabs", {
+      customer_name: customer,
+      phone,
+      amount: Number(amount.toFixed(2)),
+      concept,
+    });
+    creditTabForm.reset();
+    showTabMessage("Fiado anotado en La Libretita.");
+    announce("Fiado anotado para " + customer);
+    await refreshCreditTabs();
+  } catch (error) {
+    showTabMessage(error.detail || "No se pudo anotar el fiado. Revisa los datos.", true);
+  } finally {
+    tabsBusy = false;
+    submitBtn.disabled = false;
+    submitBtn.textContent = "Anotar fiado";
+    if (creditTabsData) renderCreditTabs(creditTabsData);
+  }
+}
+
+async function chargeCreditTab(tab, kind) {
+  if (!activeUser || tabsBusy || submitting) return;
+  tabsBusy = true;
+  showTabMessage();
+  if (creditTabsData) renderCreditTabs(creditTabsData);
+  const version = sessionVersion;
+  try {
+    const endpoint = "/api/credit-tabs/" + encodeURIComponent(tab.id) + (kind === "push" ? "/charge-push" : "/charge-qr");
+    const charge = await postJSON(endpoint, { request_id: cashRequestId() }, { timeout: 25000 });
+    if (version !== sessionVersion) return;
+    currentCharge = charge;
+    openPayment();
+    if (charge.status === "PENDING") {
+      watchCharge(charge.id);
+      startCountdown();
+    }
+    if (charge.status === "COMPLETED") announcePayment(charge);
+    refreshSales();
+    refreshCreditTabs();
+  } catch (error) {
+    if (version !== sessionVersion) return;
+    showTabMessage(error.detail || "No se pudo iniciar el cobro. Intenta de nuevo.", true);
+  } finally {
+    if (version === sessionVersion) {
+      tabsBusy = false;
+      if (creditTabsData) renderCreditTabs(creditTabsData);
+    }
+  }
+}
+
+async function payCreditTabCash(tab) {
+  if (!activeUser || tabsBusy) return;
+  if (!window.confirm("¿Registrar que " + tab.customer_name + " pagó " + money.format(tab.amount) + " en efectivo?")) return;
+  tabsBusy = true;
+  showTabMessage();
+  if (creditTabsData) renderCreditTabs(creditTabsData);
+  try {
+    const result = await postJSON("/api/credit-tabs/" + encodeURIComponent(tab.id) + "/pay-cash", {
+      request_id: cashRequestId(),
+    });
+    showTabMessage("Cuenta de " + tab.customer_name + " liquidada en efectivo.");
+    if (result.charge) announcePayment(result.charge);
+    refreshSales();
+    await refreshCreditTabs();
+  } catch (error) {
+    showTabMessage(error.detail || "No se pudo registrar el pago en efectivo.", true);
+  } finally {
+    tabsBusy = false;
+    if (creditTabsData) renderCreditTabs(creditTabsData);
+  }
+}
+
+async function cancelCreditTab(tab) {
+  if (!activeUser || tabsBusy) return;
+  if (!window.confirm("¿Anular la cuenta fiada de " + tab.customer_name + " (" + money.format(tab.amount) + ")?")) return;
+  tabsBusy = true;
+  showTabMessage();
+  try {
+    await postJSON("/api/credit-tabs/" + encodeURIComponent(tab.id) + "/cancel", {});
+    await refreshCreditTabs();
+  } catch (error) {
+    showTabMessage(error.detail || "No se pudo anular la cuenta.", true);
+  } finally {
+    tabsBusy = false;
+    if (creditTabsData) renderCreditTabs(creditTabsData);
+  }
+}
+
 function selectSection(section, focus = false) {
   if (!activeUser) return;
   for (const button of merchantNavButtons) {
@@ -719,6 +1083,7 @@ function selectSection(section, focus = false) {
     bankForm.reset();
     showBankError();
     if (section === "ventas") refreshSales();
+    if (section === "libretita") refreshCreditTabs();
   }
   if (focus) byId(section).querySelector("h1, h2").focus({ preventScroll: true });
 }
@@ -970,6 +1335,18 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
   byId("history-status").hidden = false;
   byId("transaction-list").replaceChildren();
   byId("transaction-list").hidden = true;
+  tabsRequest += 1;
+  creditTabsData = null;
+  tabsBusy = false;
+  creditTabForm.reset();
+  showTabMessage();
+  byId("tab-badge").hidden = true;
+  byId("tabs-open-total").textContent = "Por cobrar: $0.00";
+  byId("open-tabs-list").replaceChildren();
+  byId("open-tabs-list").hidden = true;
+  byId("paid-tabs-list").replaceChildren();
+  byId("paid-tabs-details").hidden = true;
+  if (pushDialog.open) pushDialog.close();
 
   authForm.reset();
   setAuthMode("login");
@@ -978,6 +1355,7 @@ function setSession(user, { message = "", error = false, focus = false } = {}) {
     selectSection("cobrar");
     readMode();
     refreshSales();
+    refreshCreditTabs();
     if (focus) byId("charge-title").focus();
   } else {
     window.speechSynthesis?.cancel();
@@ -1205,7 +1583,7 @@ for (const button of form.querySelectorAll("[data-add]")) {
 }
 
 document.addEventListener("keydown", (event) => {
-  if (!activeUser || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || paymentDialog.open) return;
+  if (!activeUser || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || paymentDialog.open || pushDialog.open) return;
   if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
 
   if (/^\d$/.test(event.key) || [".", ",", "Backspace"].includes(event.key)) {
@@ -1223,6 +1601,12 @@ form.addEventListener("submit", (event) => {
   createSale("CODI");
 });
 cashButton.addEventListener("click", () => createSale("CASH"));
+openPushButton.addEventListener("click", openPushModal);
+openTabFromChargeButton.addEventListener("click", openTabFromCaja);
+byId("close-push-dialog").addEventListener("click", () => pushDialog.close());
+pushForm.addEventListener("submit", submitDirectPush);
+creditTabForm.addEventListener("submit", createCreditTab);
+byId("refresh-tabs").addEventListener("click", refreshCreditTabs);
 byId("brand-home").addEventListener("click", (event) => {
   if (!activeUser) return;
   event.preventDefault();
@@ -1261,12 +1645,14 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !activeUser) return;
   checkChargeNow();
   if (!byId("ventas").hidden) refreshSales();
+  if (!byId("libretita").hidden) refreshCreditTabs();
 });
 
 window.addEventListener("online", () => {
   if (activeUser) {
     readMode();
     refreshSales();
+    refreshCreditTabs();
     if (!byId("banco").hidden) loadBankAccount();
   }
 });
