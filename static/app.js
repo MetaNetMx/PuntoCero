@@ -283,7 +283,8 @@ function renderCountdown() {
     return;
   }
   const minutes = Math.floor(remaining / 60);
-  element.textContent = "El QR vence en " + minutes + ":" + String(remaining % 60).padStart(2, "0");
+  const label = charge.payment_method === "CODI_PUSH" ? "La notificación vence en " : "El QR vence en ";
+  element.textContent = label + minutes + ":" + String(remaining % 60).padStart(2, "0");
   element.toggleAttribute("data-urgent", remaining <= 60);
   element.hidden = false;
 }
@@ -329,7 +330,8 @@ function renderPayment(charge) {
       : "Cobro no completado";
   byId("payment-amount").textContent = money.format(charge.amount) + " MXN";
   byId("payment-reference").textContent = "Referencia " + charge.reference +
-    (isPush && charge.customer_phone_last4 ? " · Cel. ••••" + charge.customer_phone_last4 : "");
+    (isPush && charge.customer_phone_last4 ? " · Cel. ••••" + charge.customer_phone_last4 : "") +
+    (isPush && charge.codi_folio ? " · Folio " + charge.codi_folio.slice(-6) : "");
   const description = byId("payment-description");
   if (!isPending) {
     description.textContent = finishMessage(charge);
@@ -340,7 +342,7 @@ function renderPayment(charge) {
       ? "La notificación CoDi Push de prueba se confirma en unos 3 segundos."
       : "La simulación se confirma en unos 3 segundos.";
   } else if (isPush) {
-    description.textContent = "El cliente recibió la notificación CoDi en la app de su banco. Cuando apruebe, se confirmará aquí.";
+    description.textContent = "Notificación CoDi enviada al banco del cliente. En cuanto la autorice, se confirmará aquí.";
   } else {
     description.textContent = "Escanea desde una app bancaria compatible con CoDi.";
   }
@@ -360,6 +362,8 @@ function renderPayment(charge) {
 
   byId("payment-share").hidden = !showQr || !paymentURL;
   if (paymentURL) paymentLink.href = paymentURL;
+  byId("push-rescue").hidden = !(isPush && isPending);
+  byId("fallback-push-qr").disabled = submitting || codiConfig?.codi_available !== true;
   byId("finish-payment").hidden = isPending;
   byId("cancel-payment").hidden = !isPending || isCash;
 }
@@ -379,6 +383,74 @@ function sharePayment() {
   const text = "Pago de " + money.format(currentCharge.amount) + " con CoDi (ref. " + currentCharge.reference +
     "). Abre el enlace para ver el QR:";
   shareText(text, url, "Cobro PuntoCero");
+}
+
+function sharePushGuide() {
+  if (!currentCharge || currentCharge.payment_method !== "CODI_PUSH") return;
+  const lines = [
+    "Te envié un cobro CoDi de " + money.format(currentCharge.amount) + " MXN (Ref. " + currentCharge.reference + ").",
+    "Si no te apareció la alerta, abre tu app bancaria → CoDi® → Mensajes de cobro / Cobros pendientes (BBVA, Santander, Banorte, Banco Azteca, Banamex) y autoriza el pago.",
+    "Tip: si tienes CoDi en varios bancos, revisa el último donde lo activaste.",
+  ];
+  shareText(lines.join("\n"), null, "Cobro CoDi PuntoCero");
+}
+
+async function fallbackPushToQr() {
+  if (!activeUser || !currentCharge || currentCharge.payment_method !== "CODI_PUSH" || currentCharge.status !== "PENDING" || submitting) return;
+  const previous = currentCharge;
+  const fallbackButton = byId("fallback-push-qr");
+  const cancelButton = byId("cancel-payment");
+  submitting = true;
+  fallbackButton.disabled = true;
+  cancelButton.disabled = true;
+  fallbackButton.textContent = "Generando QR…";
+  const version = sessionVersion;
+  try {
+    try {
+      const canceled = await postJSON(chargePath(previous.id) + "/cancel", {});
+      if (version !== sessionVersion) return;
+      if (canceled && canceled.status === "COMPLETED") {
+        updateCurrentCharge(canceled);
+        return;
+      }
+    } catch {
+      // Si ya había vencido, continuamos generando el QR para no perder la venta.
+    }
+    if (version !== sessionVersion) return;
+    const qrCharge = previous.credit_tab_id
+      ? await postJSON("/api/credit-tabs/" + encodeURIComponent(previous.credit_tab_id) + "/charge-qr", {
+          request_id: cashRequestId(),
+        }, { timeout: 25000 })
+      : await postJSON("/api/charges", {
+          amount: previous.amount,
+          concept: previous.concept || "Venta PuntoCero",
+          request_id: cashRequestId(),
+        }, { timeout: 25000 });
+    if (version !== sessionVersion) return;
+    stopWatching();
+    stopCountdown();
+    currentCharge = qrCharge;
+    renderPayment(qrCharge);
+    if (qrCharge.status === "PENDING") {
+      watchCharge(qrCharge.id);
+      startCountdown();
+    }
+    if (qrCharge.status === "COMPLETED") announcePayment(qrCharge);
+    announce("Cambiado a cobro con QR CoDi");
+    refreshSales();
+    if (qrCharge.credit_tab_id) refreshCreditTabs();
+  } catch (error) {
+    if (version !== sessionVersion) return;
+    byId("payment-description").textContent = error.detail || "No se pudo generar el QR de respaldo. Intenta de nuevo.";
+  } finally {
+    if (version === sessionVersion) {
+      submitting = false;
+      fallbackButton.textContent = "¿No le llegó? Cobrar con QR";
+      fallbackButton.disabled = codiConfig?.codi_available !== true;
+      cancelButton.disabled = false;
+      updateChargeButton();
+    }
+  }
 }
 
 function shareSales() {
@@ -1629,6 +1701,8 @@ paymentDialog.addEventListener("close", () => {
 byId("finish-payment").addEventListener("click", nextCharge);
 byId("cancel-payment").addEventListener("click", cancelCharge);
 byId("share-payment").addEventListener("click", sharePayment);
+byId("share-push-guide").addEventListener("click", sharePushGuide);
+byId("fallback-push-qr").addEventListener("click", fallbackPushToQr);
 byId("refresh-sales").addEventListener("click", refreshSales);
 byId("share-sales").addEventListener("click", shareSales);
 byId("discard-cash").addEventListener("click", () => {

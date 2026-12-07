@@ -5,6 +5,8 @@ import json
 from html import escape
 import logging
 import os
+import re
+import unicodedata
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -77,6 +79,31 @@ def normalize_mx_phone(value):
     if len(digits) == 12 and digits.startswith("52"):
         digits = digits[2:]
     return digits
+
+
+def sanitize_pey_concept(value: str, fallback: str) -> str:
+    ascii_text = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[^A-Za-z0-9 ]+", " ", ascii_text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:40]
+    return cleaned or fallback
+
+
+def pey_error_summary(result: httpx.Response) -> tuple[str, str]:
+    err_type = "UNKNOWN"
+    err_msg = ""
+    try:
+        body = result.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            err_type = str(err.get("type") or "UNKNOWN")[:64]
+            err_msg = str(err.get("message") or "")[:160]
+        elif isinstance(body.get("message"), str):
+            err_msg = body["message"][:160]
+    safe_msg = re.sub(r"\d{8,}", "[REDACTED]", err_msg)
+    return err_type, safe_msg
 
 
 def environment_flag(name: str, default: bool) -> bool:
@@ -367,6 +394,12 @@ class PeyQR(BaseModel):
 
 class PeyPushResult(BaseModel):
     id: str | None = Field(default=None, min_length=1, max_length=128)
+    codiId: str | None = Field(default=None, min_length=1, max_length=128)
+    transactionId: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @property
+    def provider_id(self) -> str | None:
+        return self.codiId or self.transactionId or self.id
 
 
 class PeyPaymentEvent(BaseModel):
@@ -414,6 +447,7 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
         "payment_method": charge.payment_method,
         "is_mock": charge.is_mock,
         "qr_data": charge.qr_data,
+        "codi_folio": charge.pey_qr_id if charge.payment_method == CODI_PUSH else None,
         "customer_phone_last4": charge.customer_phone_last4,
         "credit_tab_id": str(charge.credit_tab_id) if charge.credit_tab_id else None,
         # El QR o Push ya no se puede autorizar, pero se sigue esperando un aviso de pago tardío.
@@ -1140,8 +1174,8 @@ def create_app(
             if push is None:
                 stored.status = FAILED
             else:
-                if push.id:
-                    stored.pey_qr_id = push.id
+                if push.provider_id:
+                    stored.pey_qr_id = push.provider_id
                 stored.expires_at = time() + QR_DURATION
             return stored
 
@@ -1200,7 +1234,8 @@ def create_app(
             result = await request.app.state.pey.post(
                 PEY_URL,
                 headers={"Authorization": f"Bearer {settings.pey_api_key}"},
-                json={"amount": charge.amount_cents / 100, "concept": charge.concept,
+                json={"amount": charge.amount_cents / 100,
+                      "concept": sanitize_pey_concept(charge.concept, "Venta PuntoCero"),
                       "expiration": QR_DURATION, "numRef": str(charge.reference),
                       "bankAccountId": charge.pey_bank_account_id},
             )
@@ -1219,7 +1254,7 @@ def create_app(
                 json={
                     "phoneNumber": phone_number,
                     "amount": charge.amount_cents / 100,
-                    "concept": charge.concept,
+                    "concept": sanitize_pey_concept(charge.concept, "Cobro Push PuntoCero"),
                     "expiration": QR_DURATION,
                     "numRef": str(charge.reference),
                     "bankAccountId": charge.pey_bank_account_id,
@@ -1229,7 +1264,17 @@ def create_app(
             await run_in_threadpool(store_push_result, charge, None)
             raise HTTPException(502, "Pey no pudo enviar la notificación CoDi. Intenta de nuevo.") from None
         if result.status_code in {400, 422}:
+            err_type, safe_msg = pey_error_summary(result)
+            LOGGER.warning(
+                "Pey rechazó CoDi Push (ref=%s, status=%s, type=%s, msg=%s).",
+                charge.reference, result.status_code, err_type, safe_msg,
+            )
             await run_in_threadpool(store_push_result, charge, None)
+            if err_type == "INVALID_STATE":
+                raise HTTPException(
+                    422,
+                    "Tu cuenta aún no tiene CoDi Push habilitado en Pey. Verifica tu cuenta o cobra con QR.",
+                )
             raise HTTPException(
                 422,
                 "No se pudo enviar la notificación CoDi a ese celular. Verifica que tenga CoDi activo o cobra con QR.",
@@ -1241,6 +1286,11 @@ def create_app(
             result.raise_for_status()
             push = PeyPushResult.model_validate(result.json() if result.content else {})
         except (httpx.HTTPError, ValueError):
+            err_type, safe_msg = pey_error_summary(result)
+            LOGGER.warning(
+                "Pey no confirmó CoDi Push (ref=%s, status=%s, type=%s, msg=%s).",
+                charge.reference, result.status_code, err_type, safe_msg,
+            )
             await run_in_threadpool(store_push_result, charge, None)
             raise HTTPException(502, "Pey no pudo confirmar el envío del CoDi Push. Intenta de nuevo.") from None
         return await run_in_threadpool(store_push_result, charge, push)
@@ -1291,7 +1341,7 @@ def create_app(
             tab = await run_in_threadpool(load_open_tab)
             amount_cents = tab.amount_cents
             phone_number = tab.phone
-            concept = f"Libretita: {tab.customer_name}"[:40]
+            concept = f"Libretita {tab.customer_name}"[:40]
         charge, created = await run_in_threadpool(
             record_push_charge,
             amount_cents,
@@ -1377,7 +1427,7 @@ def create_app(
                 return tab
 
         tab = await run_in_threadpool(load_tab)
-        concept = f"Libretita: {tab.customer_name}"[:40]
+        concept = f"Libretita {tab.customer_name}"[:40]
         charge, created = await run_in_threadpool(
             record_push_charge,
             tab.amount_cents,
@@ -1415,7 +1465,7 @@ def create_app(
         tab = await run_in_threadpool(load_tab)
         qr_payload = CodiChargeInput(
             amount=(Decimal(tab.amount_cents) / Decimal(100)).quantize(Decimal("0.01")),
-            concept=f"Libretita: {tab.customer_name}"[:40],
+            concept=f"Libretita {tab.customer_name}"[:40],
             request_id=payload.request_id,
         )
         charge, created = await run_in_threadpool(
@@ -1449,7 +1499,7 @@ def create_app(
             if tab.status != TAB_OPEN:
                 raise HTTPException(409, "Esta cuenta ya está liquidada o cancelada.")
             now = time()
-            concept = f"Libretita: {tab.customer_name}"[:40]
+            concept = f"Libretita {tab.customer_name}"[:40]
             statement = insert_for(engine)(Charge).values(
                 id=uuid4().hex, public_token=uuid4().hex, user_id=user_id,
                 request_id=payload.request_id, payment_method=CASH, is_mock=False,

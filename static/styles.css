@@ -597,3 +597,23 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
 .push-dialog-body { text-align: left; justify-items: stretch; }
 .push-dialog-body h2, .push-dialog-body .payment-amount, .push-dialog-body .payment-description { text-align: center; }
 .push-form { margin-block-start: 14px; width: 100%; }
+.push-rescue {
+  display: grid;
+  width: 100%;
+  gap: 6px;
+  margin-block-start: 10px;
+}
+.push-rescue .button {
+  margin-block-start: 0;
+}
+.push-rescue-tip {
+  margin: 0 0 4px;
+  padding: 10px 12px;
+  border: 1px solid #d9e0d3;
+  border-radius: 10px;
+  background: #f6f8ed;
+  color: var(--muted);
+  font-size: .83rem;
+  line-height: 1.38;
+  text-align: left;
+}

@@ -330,6 +330,156 @@ class CoDiPushAndLibretitaTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=5)
 
+    def test_pey_push_stores_codi_folio_sanitizes_concept_and_logs_safe_errors(self):
+        import json as jsonlib
+
+        pey_payloads = []
+        pn_mode = {"mode": "ok"}
+
+        def pey_handler(request: httpx.Request) -> httpx.Response:
+            body = jsonlib.loads(request.read().decode())
+            if request.method == "POST" and request.url.path == "/bank-account":
+                return httpx.Response(201, json={"id": ALFA_BANK_ID, "codiStatus": "ACTIVE", "clabe": ALFA_CLABE})
+            if request.method == "POST" and request.url.path == "/codi/pn":
+                pey_payloads.append(body)
+                if pn_mode["mode"] == "ok":
+                    return httpx.Response(200, json={
+                        "transactionId": "01M9724YTMVK9WKHA6F53DB9TZ",
+                        "codiId": "12345678901234567890",
+                    })
+                if pn_mode["mode"] == "bad_phone":
+                    return httpx.Response(400, json={
+                        "error": {
+                            "type": "INVALID_PARAMETER",
+                            "message": "Phone 3322450793 is not registered in CoDi",
+                        }
+                    })
+                return httpx.Response(400, json={
+                    "error": {
+                        "type": "INVALID_STATE",
+                        "message": "API key does not have CoDi enabled",
+                    }
+                })
+            return httpx.Response(404, json={"message": "unexpected"})
+
+        settings = Settings(
+            mock_payment=False,
+            pey_platform_enabled=True,
+            pey_api_key="fixture-pey-key",
+            pey_webhook_secret=TEST_WEBHOOK_SECRET,
+            public_base_url=HOSTED_ORIGIN,
+            supabase_url=SUPABASE_URL,
+            supabase_publishable_key=SUPABASE_KEY,
+            database_path=self.database_path,
+        )
+        app = create_app(settings, pey_transport=httpx.MockTransport(pey_handler), auth_transport=self.make_auth_transport())
+        with TestClient(app, base_url=HOSTED_ORIGIN) as client:
+            self.sign_in(client, "fixture-access-alfa")
+            self.assertEqual(client.post("/api/bank-account", json={
+                "holder_name": "Comercio Alfa", "clabe": ALFA_CLABE, "consent": True, "entity": "PERSON",
+            }).status_code, 201)
+
+            tab = client.post("/api/credit-tabs", json={
+                "customer_name": "Doña Lupita: Piña #3",
+                "phone": "3311112222",
+                "amount": 55,
+                "concept": "Fruta",
+            }).json()["tab"]
+
+            res = client.post(f"/api/credit-tabs/{tab['id']}/charge-push", json={"request_id": str(uuid4())})
+            self.assertEqual(res.status_code, 201)
+            charge = res.json()
+            self.assertEqual(charge["codi_folio"], "12345678901234567890")
+            self.assertEqual(pey_payloads[0]["concept"], "Libretita Dona Lupita Pina 3")
+
+            with closing(sqlite3.connect(self.database_path)) as conn:
+                stored_folio = conn.execute("select pey_qr_id from transactions where id = ?", (charge["id"],)).fetchone()[0]
+            self.assertEqual(stored_folio, "12345678901234567890")
+
+            # Error 400 de Pey: se registra tipo/mensaje en log SIN exponer teléfonos.
+            pn_mode["mode"] = "bad_phone"
+            with self.assertLogs("app", level="WARNING") as logs:
+                fail1 = client.post("/api/charges/push", json={
+                    "amount": 10.0, "phone_number": "3322450793", "concept": "Café #1", "request_id": str(uuid4()),
+                })
+            self.assertEqual(fail1.status_code, 422)
+            self.assertEqual(pey_payloads[1]["concept"], "Cafe 1")
+            joined_logs = "\n".join(logs.output)
+            self.assertIn("INVALID_PARAMETER", joined_logs)
+            self.assertIn("[REDACTED]", joined_logs)
+            self.assertNotIn("3322450793", joined_logs)
+
+            pn_mode["mode"] = "invalid_state"
+            with self.assertLogs("app", level="WARNING"):
+                fail2 = client.post("/api/charges/push", json={
+                    "amount": 10.0, "phone_number": "3322450793", "concept": "Prueba", "request_id": str(uuid4()),
+                })
+            self.assertEqual(fail2.status_code, 422)
+            self.assertIn("CoDi Push habilitado", fail2.json()["detail"])
+
+    def test_browser_push_rescue_and_fallback_to_qr_e2e(self):
+        if sync_playwright is None:
+            self.skipTest("Playwright no está instalado.")
+
+        port = free_port()
+        origin = f"http://127.0.0.1:{port}"
+        settings = Settings(
+            mock_payment=True,
+            mock_delay=12.0,
+            public_base_url=origin,
+            supabase_url=SUPABASE_URL,
+            supabase_publishable_key=SUPABASE_KEY,
+            database_path=self.database_path,
+        )
+        app_instance = create_app(settings, auth_transport=self.make_auth_transport())
+        server = uvicorn.Server(uvicorn.Config(app_instance, host="127.0.0.1", port=port, log_level="error"))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.time() + 10
+        while not server.started and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(server.started)
+
+        console_errors: list[str] = []
+        try:
+            with sync_playwright() as pw:
+                browser = launch_browser(pw)
+                if browser is None:
+                    self.skipTest("Chrome/Chromium no disponible.")
+                try:
+                    page = browser.new_context(viewport={"width": 360, "height": 780}).new_page()
+                    page.on("pageerror", lambda err: console_errors.append(str(err)))
+                    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+                    page.goto(origin, wait_until="networkidle")
+                    page.fill("#auth-email", ALFA["email"])
+                    page.fill("#auth-password", "clave-de-prueba-123")
+                    page.click("#auth-submit")
+                    page.wait_for_selector("#merchant-view:not([hidden])", timeout=8000)
+
+                    page.click('button[data-add="5000"]')
+                    page.click("#open-push-dialog")
+                    page.wait_for_selector("#push-dialog[open]", timeout=5000)
+                    page.fill("#push-phone", "3322450793")
+                    page.click("#submit-push")
+
+                    page.wait_for_selector("#payment-dialog[open]", timeout=5000)
+                    page.wait_for_selector("#push-rescue:not([hidden])", timeout=5000)
+                    self.assertTrue(page.locator("#share-push-guide").is_visible())
+                    self.assertTrue(page.locator("#fallback-push-qr").is_visible())
+
+                    # 1-tap fallback a QR CoDi sin perder la venta.
+                    page.click("#fallback-push-qr")
+                    page.wait_for_selector("#payment-visual:not([hidden])", timeout=5000)
+                    self.assertTrue(page.locator("#push-rescue").is_hidden())
+                    self.assertTrue(page.locator("#payment-share").is_visible())
+                    self.assertEqual(console_errors, [])
+                finally:
+                    browser.close()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()
