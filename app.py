@@ -6,9 +6,10 @@ from html import escape
 import logging
 import os
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from time import time
@@ -26,7 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from qrcode.image.svg import SvgPathFillImage
-from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, update
+from sqlalchemy import ForeignKey, Index, URL, UniqueConstraint, Uuid, create_engine, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import DataError, IntegrityError, OperationalError, SQLAlchemyError
@@ -41,6 +42,7 @@ from ratelimit import RateLimiter
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
+PAGE_ASSETS = ("tailwind.css", "styles.css", "app.js")
 LOCAL_ORIGIN = "http://127.0.0.1:8768"
 MEXICO_CITY = ZoneInfo("America/Mexico_City")
 PEY_ROOT = "https://api.pey.mx"
@@ -78,11 +80,13 @@ class Settings:
     database_url: str = ""
     supabase_url: str = ""
     supabase_publishable_key: str = ""
+    auth_recovery_secret: str = field(default="", repr=False)
     mock_payment: bool = True
     mock_delay: float = 3.0
-    pey_api_key: str = ""
-    pey_webhook_secret: str = ""
+    pey_api_key: str = field(default="", repr=False)
+    pey_webhook_secret: str = field(default="", repr=False)
     pey_platform_enabled: bool = False
+    pilot_owner_id: str = ""
     real_owner_id: str = ""
     public_base_url: str = LOCAL_ORIGIN
     allowed_email_domains: tuple[str, ...] = ()
@@ -93,10 +97,12 @@ class Settings:
             database_url=os.getenv("DATABASE_URL", "").strip(),
             supabase_url=os.getenv("SUPABASE_URL", "").strip(),
             supabase_publishable_key=os.getenv("SUPABASE_PUBLISHABLE_KEY", "").strip(),
+            auth_recovery_secret=os.getenv("AUTH_RECOVERY_SECRET", "").strip(),
             mock_payment=environment_flag("MOCK_PAYMENT", True),
             pey_api_key=os.getenv("PEY_API_KEY", "").strip(),
             pey_webhook_secret=os.getenv("PEY_WEBHOOK_SECRET", "").strip(),
             pey_platform_enabled=environment_flag("PEY_PLATFORM_ENABLED", False),
+            pilot_owner_id=os.getenv("PUNTOCERO_PILOT_OWNER_ID", "").strip(),
             real_owner_id=os.getenv("PUNTOCERO_REAL_OWNER_ID", "").strip(),
             public_base_url=(os.getenv("PUBLIC_BASE_URL") or LOCAL_ORIGIN).strip(),
             allowed_email_domains=tuple(
@@ -117,13 +123,18 @@ class Settings:
             or origin.password or origin.path not in {"", "/"} or origin.query or origin.fragment
         ):
             raise ValueError("PUBLIC_BASE_URL debe ser el origen público, por ejemplo https://puntocero.example.")
-        if not self.mock_payment and self.pey_platform_enabled and not (self.pey_api_key and self.pey_webhook_secret):
-            raise ValueError("Configura PEY_API_KEY y PEY_WEBHOOK_SECRET para habilitar la integración de plataforma.")
-        if self.real_owner_id:
-            try:
-                UUID(self.real_owner_id)
-            except ValueError:
-                raise ValueError("PUNTOCERO_REAL_OWNER_ID debe ser el UUID del usuario de Supabase.") from None
+        if not self.mock_payment:
+            if self.pey_platform_enabled and self.pilot_owner_id:
+                raise ValueError("Elige un piloto de un comercio o la integración de plataforma.")
+            if (self.pey_platform_enabled or self.pilot_owner_id) and not (self.pey_api_key and self.pey_webhook_secret):
+                raise ValueError("Configura PEY_API_KEY y PEY_WEBHOOK_SECRET para habilitar CoDi real.")
+        for variable, owner in (("PUNTOCERO_REAL_OWNER_ID", self.real_owner_id),
+                                ("PUNTOCERO_PILOT_OWNER_ID", self.pilot_owner_id)):
+            if owner:
+                try:
+                    UUID(owner)
+                except ValueError:
+                    raise ValueError(f"{variable} debe ser el UUID del usuario de Supabase.") from None
 
 
 class Base(DeclarativeBase):
@@ -326,7 +337,14 @@ def payment_state(charge: Charge, request: Request, settings: Settings) -> dict:
     }
 
 
+def preserve_bank_timestamp_precision(session: Session) -> None:
+    # PostgreSQL can round float output. The bank update compares the timestamp exactly.
+    if session.get_bind().dialect.name == "postgresql":
+        session.execute(text("SET LOCAL extra_float_digits = 3"))
+
+
 def read_bank_account(session: Session, user_id: UUID, is_mock: bool) -> BankAccount | None:
+    preserve_bank_timestamp_precision(session)
     return session.get(BankAccount, (user_id, is_mock))
 
 
@@ -415,6 +433,7 @@ def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, 
         & (BankAccount.updated_at <= stale_registration_cutoff())
     )
     with Session(engine, expire_on_commit=False) as session, session.begin():
+        preserve_bank_timestamp_precision(session)
         account = session.scalar(statement.on_conflict_do_update(
             index_elements=[BankAccount.user_id, BankAccount.is_mock],
             set_=values,
@@ -428,6 +447,7 @@ def reserve_bank_registration(engine, user_id: UUID, payload: BankAccountInput, 
 def update_bank_registration(engine, account: BankAccount, status: str, bank_id: str | None) -> BankAccount:
     # Keep changes supplied by a concurrent signed webhook ahead of an older read from Pey.
     with Session(engine, expire_on_commit=False) as session, session.begin():
+        preserve_bank_timestamp_precision(session)
         statement = update(BankAccount).where(
             BankAccount.user_id == account.user_id,
             BankAccount.is_mock == account.is_mock,
@@ -555,6 +575,8 @@ def create_app(
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.validate()
+    asset_revision = sha256(b"\0".join((STATIC / name).read_bytes() for name in PAGE_ASSETS)).hexdigest()[:16]
+    index_html = (STATIC / "index.html").read_text(encoding="utf-8").replace("__ASSET_VERSION__", asset_revision)
     if settings.database_url:
         engine = create_engine(
             settings.database_url, pool_pre_ping=True, pool_size=5, max_overflow=3, pool_timeout=5,
@@ -571,11 +593,20 @@ def create_app(
     browser_auth = BrowserAuth(AuthSettings(
         supabase_url=settings.supabase_url,
         supabase_publishable_key=settings.supabase_publishable_key,
+        recovery_secret=settings.auth_recovery_secret,
         public_base_url=settings.public_base_url,
         allowed_email_domains=settings.allowed_email_domains,
     ), transport=auth_transport)
     legacy_owner = UUID(settings.real_owner_id) if settings.real_owner_id else None
-    codi_mode = "DEMO" if settings.mock_payment else ("REAL" if settings.pey_platform_enabled else "DISABLED")
+    pilot_owner = UUID(settings.pilot_owner_id) if settings.pilot_owner_id else None
+
+    def codi_mode_for(user_id: UUID) -> str:
+        if settings.mock_payment:
+            return "DEMO"
+        if settings.pey_platform_enabled or user_id == pilot_owner:
+            return "REAL"
+        return "DEMO" if pilot_owner else "DISABLED"
+
     public_https = settings.public_base_url.startswith("https://")
     if settings.mock_payment and public_https:
         LOGGER.warning(
@@ -595,20 +626,20 @@ def create_app(
         if content_type != "application/json":
             raise HTTPException(415, "Envía los datos como application/json.")
 
-    def require_codi_enabled() -> None:
-        if codi_mode == "DISABLED":
+    def require_codi_enabled(mode: str) -> None:
+        if mode == "DISABLED":
             raise HTTPException(503, "CoDi real todavía no está habilitado. Puedes registrar ventas en efectivo.")
 
     def load_bank_account(user_id: UUID) -> BankAccount | None:
         with Session(engine) as session:
-            return read_bank_account(session, user_id, settings.mock_payment)
+            return read_bank_account(session, user_id, codi_mode_for(user_id) == "DEMO")
 
     def has_active_bank_account(account: BankAccount | None) -> bool:
         return account is not None and account.status == ACTIVE and account.pey_bank_account_id is not None
 
     def read_mcp_account(user_id: UUID) -> dict:
         account = load_bank_account(user_id)
-        return {"status": account.status if account else "NOT_LINKED", "codi_mode": codi_mode}
+        return {"status": account.status if account else "NOT_LINKED", "codi_mode": codi_mode_for(user_id)}
 
     def read_mcp_daily_sales(user_id: UUID) -> dict:
         bounds = today_bounds()
@@ -700,7 +731,13 @@ def create_app(
 
     @_app.get("/")
     def index():
-        return FileResponse(STATIC / "index.html")
+        return HTMLResponse(index_html)
+
+    @_app.api_route("/assets/{version}/{name}", methods=["GET", "HEAD"])
+    def page_asset(version: str, name: str):
+        if version != asset_revision or name not in PAGE_ASSETS:
+            raise HTTPException(404, headers=NO_STORE)
+        return FileResponse(STATIC / name, headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
     @_app.get("/salud")
     def health():
@@ -717,10 +754,12 @@ def create_app(
 
     @_app.get("/api/config")
     def configuration(user: AuthUser = Depends(browser_auth.require_user)):
-        available = codi_mode == "DEMO" or (
-            codi_mode == "REAL" and has_active_bank_account(load_bank_account(UUID(str(user.id))))
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        available = mode == "DEMO" or (
+            mode == "REAL" and has_active_bank_account(load_bank_account(user_id))
         )
-        return {"mock_payment": settings.mock_payment, "codi_mode": codi_mode, "codi_available": available}
+        return {"mock_payment": mode == "DEMO", "codi_mode": mode, "codi_available": available}
 
     @_app.get("/api/bank-account")
     def bank_account(user: AuthUser = Depends(browser_auth.require_user)):
@@ -729,9 +768,12 @@ def create_app(
     @_app.post("/api/bank-account", status_code=201)
     async def register_bank_account(payload: BankAccountInput, request: Request, user: AuthUser = Depends(browser_auth.require_user)):
         check_pos_post(request)
-        require_codi_enabled()
-        account = await run_in_threadpool(reserve_bank_registration, engine, UUID(str(user.id)), payload, settings.mock_payment)
-        if settings.mock_payment:
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        require_codi_enabled(mode)
+        is_mock = mode == "DEMO"
+        account = await run_in_threadpool(reserve_bank_registration, engine, user_id, payload, is_mock)
+        if is_mock:
             return {"account": bank_account_state(account)}
 
         try:
@@ -767,15 +809,19 @@ def create_app(
             LOGGER.error("Pey devolvió un id de cuenta bancaria ya vinculado a otro comercio.")
             await run_in_threadpool(update_bank_registration, engine, account, BANK_ERROR, None)
             raise HTTPException(409, "Esta cuenta ya está vinculada a otro comercio. Contacta a soporte.") from None
+        if saved.pey_bank_account_id != registered.id:
+            raise HTTPException(503, "No pudimos guardar el alta de Pey. Contacta a soporte antes de reintentar.")
         return {"account": bank_account_state(saved)}
 
     @_app.post("/api/bank-account/refresh")
     async def refresh_bank_account(request: Request, user: AuthUser = Depends(browser_auth.require_user)):
         check_pos_post(request)
-        account = await run_in_threadpool(load_bank_account, UUID(str(user.id)))
-        if settings.mock_payment or account is None or account.pey_bank_account_id is None:
+        user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        account = await run_in_threadpool(load_bank_account, user_id)
+        if mode == "DEMO" or account is None or account.pey_bank_account_id is None:
             return {"account": bank_account_state(account)}
-        require_codi_enabled()
+        require_codi_enabled(mode)
 
         account_id = account.pey_bank_account_id
         try:
@@ -929,10 +975,11 @@ def create_app(
     async def new_charge(payload: CodiChargeInput, request: Request, response: Response,
                          user: AuthUser = Depends(browser_auth.require_user)):
         check_pos_post(request)
-        require_codi_enabled()
         user_id = UUID(str(user.id))
+        mode = codi_mode_for(user_id)
+        require_codi_enabled(mode)
         check_sale_rate(user_id)
-        is_mock = settings.mock_payment
+        is_mock = mode == "DEMO"
         charge, created = await run_in_threadpool(record_charge, payload, user_id, is_mock)
         if not created:
             response.status_code = 200

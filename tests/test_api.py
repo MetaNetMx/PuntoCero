@@ -1,6 +1,7 @@
 import base64
 import hmac
 import json
+import re
 import sqlite3
 import time
 import unittest
@@ -8,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -87,7 +89,23 @@ class PuntoCeroApiTests(unittest.TestCase):
     def unexpected_pey_request(self, request):
         self.fail(f"Petición inesperada a Pey: {request.method} {request.url.path}")
 
-    def real_app(self):
+    def test_page_uses_versioned_assets_and_rejects_unknown_revisions(self):
+        with TestClient(self.mock_app()) as client:
+            page = client.get("/")
+            self.assertEqual(page.headers["Cache-Control"], "no-store")
+            assets = re.findall(r'/assets/([0-9a-f]{16})/(app\.js|styles\.css|tailwind\.css)', page.text)
+            self.assertEqual({name for _, name in assets}, {"app.js", "styles.css", "tailwind.css"})
+            self.assertEqual(len({version for version, _ in assets}), 1)
+            for version, name in assets:
+                response = client.get(f"/assets/{version}/{name}")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("immutable", response.headers["Cache-Control"])
+                self.assertEqual(response.content, client.get(f"/static/{name}").content)
+            missing = client.get("/assets/old/app.js")
+            self.assertEqual(missing.status_code, 404)
+            self.assertEqual(missing.headers["Cache-Control"], "no-store")
+
+    def real_app(self, *, pilot_owner_id=""):
         provider_accounts = {}
         candidate_ids = {ALFA_CLABE: ALFA_BANK_ID, BETA_CLABE: BETA_BANK_ID}
         self.qr_requests = {}
@@ -122,7 +140,8 @@ class PuntoCeroApiTests(unittest.TestCase):
 
         settings = self.settings(
             mock_payment=False,
-            pey_platform_enabled=True,
+            pey_platform_enabled=not pilot_owner_id,
+            pilot_owner_id=pilot_owner_id,
             pey_api_key="pey-test-only",
             pey_webhook_secret=TEST_WEBHOOK_SECRET,
             public_base_url=HOSTED_ORIGIN,
@@ -381,6 +400,47 @@ class PuntoCeroApiTests(unittest.TestCase):
             self.assertIs(config["codi_available"], False)
             unavailable = client.post("/api/charges", headers=headers, json={"amount": 10})
             self.assertEqual(unavailable.status_code, 503, unavailable.text)
+
+    def test_pilot_keeps_other_commerces_in_demo_and_requires_owner_bank_activation(self):
+        owner_headers = self.session_headers("alfa", hosted=True)
+        other_headers = self.session_headers("beta", hosted=True)
+        with TestClient(self.real_app(pilot_owner_id=ALFA["id"]), base_url=HOSTED_ORIGIN) as client:
+            self.assertEqual(client.get("/api/config", headers=owner_headers).json(), {
+                "mock_payment": False, "codi_mode": "REAL", "codi_available": False,
+            })
+            self.assertEqual(client.get("/api/config", headers=other_headers).json(), {
+                "mock_payment": True, "codi_mode": "DEMO", "codi_available": True,
+            })
+            self.assertEqual(client.post("/api/charges", headers=owner_headers, json={"amount": 10}).status_code, 409)
+
+            other = self.register_bank_account(client, headers=other_headers, holder_name="Otro comercio", clabe=BETA_CLABE)
+            self.assertTrue(other["is_mock"])
+            self.assertTrue(self.create_charge(client, headers=other_headers)["is_mock"])
+
+            owner = self.register_bank_account(client, headers=owner_headers, holder_name="Tienda piloto", clabe=ALFA_CLABE)
+            self.assertFalse(owner["is_mock"])
+            self.assertEqual(owner["status"], "PENDING")
+            self.assertEqual(client.post("/api/charges", headers=owner_headers, json={"amount": 10}).status_code, 409)
+
+            refreshed = client.post("/api/bank-account/refresh", headers=owner_headers, json={})
+            self.assertEqual(refreshed.json()["account"]["status"], "ACTIVE")
+            self.assertFalse(self.create_charge(client, headers=owner_headers)["is_mock"])
+
+    def test_bank_registration_reports_save_conflict_without_resubmitting_to_pey(self):
+        headers = self.session_headers("alfa", hosted=True)
+        payload = {"holder_name": "Tienda Alfa", "clabe": ALFA_CLABE, "consent": True}
+        with TestClient(self.real_app(), base_url=HOSTED_ORIGIN) as client:
+            with patch("app.update_bank_registration") as save_account:
+                save_account.side_effect = lambda engine, account, status, bank_id: account
+                response = client.post("/api/bank-account", headers=headers, json=payload)
+                self.assertEqual(response.status_code, 503)
+                save_account.assert_called_once()
+
+            account = client.get("/api/bank-account", headers=headers).json()["account"]
+            self.assertEqual(account["status"], "REGISTERING")
+            self.assertIs(account["can_retry"], False)
+            retry = client.post("/api/bank-account", headers=headers, json=payload)
+            self.assertEqual(retry.status_code, 409)
 
     def test_pey_qr_uses_the_active_account_and_webhook_requires_its_bank_qr_and_amount(self):
         mock_headers = self.session_headers()

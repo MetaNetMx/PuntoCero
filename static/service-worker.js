@@ -1,4 +1,4 @@
-const CACHE_NAME = "puntocero-shell-v4";
+const CACHE_NAME = "puntocero-shell-v6";
 // Con señal pero sin datos, fetch puede colgarse decenas de segundos: pasado este tiempo se usa la copia guardada.
 const NETWORK_TIMEOUT = 4000;
 
@@ -8,18 +8,13 @@ function fetchWithTimeout(request) {
   return fetch(request, { signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 const OFFLINE_PAGE = "/static/offline.html";
-const ASSETS = [
-  OFFLINE_PAGE,
-  "/static/styles.css",
-  "/static/tailwind.css",
-  "/static/app.js",
-  "/static/manifest.webmanifest",
-  "/static/icon-192.png",
-  "/static/icon-512.png",
-];
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)));
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    await cache.add(new Request(OFFLINE_PAGE, { cache: "reload" }));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", (event) => {
@@ -42,14 +37,6 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(fetchWithTimeout(request).catch(async () => {
       const cache = await caches.open(CACHE_NAME);
       return (await cache.match(OFFLINE_PAGE)) || Response.error();
-    }));
-    return;
-  }
-
-  if (ASSETS.includes(url.pathname)) {
-    event.respondWith(fetchWithTimeout(request).catch(async () => {
-      const cache = await caches.open(CACHE_NAME);
-      return (await cache.match(url.pathname)) || Response.error();
     }));
   }
 });

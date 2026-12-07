@@ -120,6 +120,8 @@ button:disabled { cursor: default; }
   font-size: 1rem;
 }
 .auth-field input::placeholder { color: var(--muted); }
+.password-control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.password-control .text-button, .auth-panel .auth-link { min-height: 48px; }
 .auth-panel .button { width: 100%; margin-block-start: 13px; }
 .auth-toggle { margin-block-start: 5px; margin-inline-start: -6px; }
 .account-bar {
