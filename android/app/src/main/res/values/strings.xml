@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="appName" translatable="false">PuntoCero</string>
+    <string name="launcherName" translatable="false">PuntoCero</string>
+    <string name="hostName" translatable="false">puntocero-production.up.railway.app</string>
+    <string name="launchUrl" translatable="false">https://puntocero-production.up.railway.app/</string>
+    <string name="providerAuthority" translatable="false">mx.puntocero.app.fileprovider</string>
+    <string name="fallbackType" translatable="false">customtabs</string>
+    <string name="shortcut_new_sale_short">Cobrar</string>
+    <string name="shortcut_new_sale_long">Nuevo cobro en PuntoCero</string>
+    <string name="assetStatements" translatable="false">
+        [{
+            \"relation\": [\"delegate_permission/common.handle_all_urls\"],
+            \"target\": {
+                \"namespace\": \"web\",
+                \"site\": \"https://puntocero-production.up.railway.app\"
+            }
+        }]
+    </string>
+</resources>

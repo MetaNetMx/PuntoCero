@@ -113,6 +113,12 @@ def environment_flag(name: str, default: bool) -> bool:
     return value in {"true", "1"}
 
 
+DEFAULT_ANDROID_PACKAGE = "mx.puntocero.app"
+DEFAULT_ANDROID_SHA256 = (
+    "40:D8:8C:9A:3E:EE:61:22:C7:D3:40:BB:6B:E1:A5:D2:12:55:9B:74:C2:13:B1:94:95:83:2C:F6:DB:44:7C:94",
+)
+
+
 @dataclass(frozen=True)
 class Settings:
     database_path: Path | None = None  # Explicit SQLite fixture for offline API tests.
@@ -129,9 +135,14 @@ class Settings:
     real_owner_id: str = ""
     public_base_url: str = LOCAL_ORIGIN
     allowed_email_domains: tuple[str, ...] = ()
+    android_package_name: str = DEFAULT_ANDROID_PACKAGE
+    android_sha256_fingerprints: tuple[str, ...] = DEFAULT_ANDROID_SHA256
 
     @classmethod
     def from_env(cls) -> Settings:
+        raw_fingerprints = tuple(
+            fp.strip().upper() for fp in os.getenv("ANDROID_SHA256_FINGERPRINTS", "").split(",") if fp.strip()
+        )
         return cls(
             database_url=os.getenv("DATABASE_URL", "").strip(),
             supabase_url=os.getenv("SUPABASE_URL", "").strip(),
@@ -147,6 +158,8 @@ class Settings:
             allowed_email_domains=tuple(
                 domain.strip().lower() for domain in os.getenv("ALLOWED_EMAIL_DOMAINS", "").split(",") if domain.strip()
             ),
+            android_package_name=(os.getenv("ANDROID_PACKAGE_NAME") or DEFAULT_ANDROID_PACKAGE).strip(),
+            android_sha256_fingerprints=raw_fingerprints or DEFAULT_ANDROID_SHA256,
         )
 
     def validate(self) -> None:
@@ -925,6 +938,19 @@ def create_app(
     @_app.get("/service-worker.js")
     def service_worker():
         return FileResponse(STATIC / "service-worker.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+
+    @_app.get("/.well-known/assetlinks.json")
+    def android_asset_links():
+        # Digital Asset Links para que Chrome abra PuntoCero Android (TWA) en pantalla completa sin barra URL.
+        payload = [{
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": settings.android_package_name,
+                "sha256_cert_fingerprints": list(settings.android_sha256_fingerprints),
+            },
+        }]
+        return JSONResponse(payload, headers={"Cache-Control": "public, max-age=3600"})
 
     @_app.get("/api/config")
     def configuration(user: AuthUser = Depends(browser_auth.require_user)):

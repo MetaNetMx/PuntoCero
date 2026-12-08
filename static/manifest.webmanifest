@@ -1,15 +1,22 @@
 {
   "id": "/",
-  "name": "PuntoCero · Terminal de cobro",
+  "name": "PuntoCero · Terminal CoDi",
   "short_name": "PuntoCero",
+  "description": "Caja móvil 0% comisión con CoDi QR, CoDi Push, La Libretita y efectivo sin señal.",
   "lang": "es-MX",
+  "dir": "ltr",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#f9faf1",
+  "orientation": "portrait-primary",
+  "background_color": "#122b24",
   "theme_color": "#122b24",
+  "categories": ["finance", "business"],
+  "prefer_related_applications": false,
   "icons": [
     {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
-    {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}
+    {"src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable"},
+    {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
   ]
 }

@@ -5,3 +5,11 @@ __pycache__/
 *.py[cod]
 data/
 node_modules/
+*.keystore
+*.jks
+*.apk
+*.aab
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
