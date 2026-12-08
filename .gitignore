@@ -9,7 +9,10 @@ node_modules/
 *.jks
 *.apk
 *.aab
+*.ipa
 android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
+ios/PuntoCero.xcodeproj/
+ios/build/

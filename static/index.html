@@ -2,12 +2,17 @@
 <html lang="es-MX">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#122b24">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="PuntoCero">
   <meta name="description" content="Caja de mostrador para registrar ventas en efectivo y cobrar con QR CoDi.">
   <title>PuntoCero · Terminal CoDi</title>
   <link rel="icon" href="/static/icon-192.png">
-  <link rel="apple-touch-icon" href="/static/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon-180.png">
+  <link rel="apple-touch-startup-image" href="/static/apple-splash-1170x2532.png">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="stylesheet" href="/assets/__ASSET_VERSION__/tailwind.css">
   <link rel="stylesheet" href="/assets/__ASSET_VERSION__/styles.css">
@@ -24,6 +29,11 @@
       <span class="mode-chip" id="mode-chip" hidden>Conectando</span>
     </div>
   </header>
+
+  <aside class="shell ios-install-banner" id="ios-install-banner" aria-label="Instalar en iPhone" hidden>
+    <p><strong>Instala PuntoCero en tu iPhone:</strong> toca <strong>Compartir</strong> (↑) y elige <strong>«Agregar a inicio»</strong> para abrirlo a pantalla completa.</p>
+    <button type="button" class="text-button" id="dismiss-ios-banner" aria-label="Ocultar aviso de instalación">×</button>
+  </aside>
 
   <main class="shell auth-shell" id="auth-view">
     <section class="auth-panel" aria-labelledby="auth-title">

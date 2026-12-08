@@ -19,7 +19,7 @@ body { margin: 0; min-width: 320px; }
 [hidden] { display: none !important; }
 h1, h2, h3, p, dd { margin: 0; }
 button, input { font: inherit; }
-button, input, a { touch-action: manipulation; }
+button, input, a { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 a { color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
@@ -29,6 +29,7 @@ button:disabled { cursor: default; }
 .site-header {
   background: var(--brand);
   color: #f9faf1;
+  padding-top: env(safe-area-inset-top, 0px);
 }
 .site-header-inner {
   min-height: 70px;
@@ -150,7 +151,7 @@ button:disabled { cursor: default; }
   max-width: 700px;
   display: grid;
   gap: 10px;
-  padding-block: 6px 38px;
+  padding-block: 6px calc(38px + env(safe-area-inset-bottom, 0px));
 }
 .merchant-nav {
   display: grid;
@@ -724,4 +725,27 @@ dialog[data-status="COMPLETED"] { background: #f1f9e6; }
 .bank-guide li {
   margin-block: 4px;
   line-height: 1.35;
+}
+
+/* M5 iOS: guía de instalación nativa en Safari iPhone y soporte safe-area */
+.ios-install-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-block-start: 10px;
+  padding: 10px 14px;
+  border: 1px solid #c7d9bf;
+  border-radius: 14px;
+  background: #edf5e4;
+  color: var(--brand);
+  font-size: .86rem;
+  line-height: 1.35;
+}
+.ios-install-banner p { margin: 0; }
+.ios-install-banner .text-button {
+  min-height: 40px;
+  font-size: 1.35rem;
+  line-height: 1;
+  flex-shrink: 0;
 }

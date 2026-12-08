@@ -137,6 +137,8 @@ class Settings:
     allowed_email_domains: tuple[str, ...] = ()
     android_package_name: str = DEFAULT_ANDROID_PACKAGE
     android_sha256_fingerprints: tuple[str, ...] = DEFAULT_ANDROID_SHA256
+    ios_bundle_id: str = DEFAULT_ANDROID_PACKAGE
+    apple_team_id: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -160,6 +162,8 @@ class Settings:
             ),
             android_package_name=(os.getenv("ANDROID_PACKAGE_NAME") or DEFAULT_ANDROID_PACKAGE).strip(),
             android_sha256_fingerprints=raw_fingerprints or DEFAULT_ANDROID_SHA256,
+            ios_bundle_id=(os.getenv("IOS_BUNDLE_ID") or DEFAULT_ANDROID_PACKAGE).strip(),
+            apple_team_id=os.getenv("APPLE_TEAM_ID", "").strip().upper(),
         )
 
     def validate(self) -> None:
@@ -951,6 +955,26 @@ def create_app(
             },
         }]
         return JSONResponse(payload, headers={"Cache-Control": "public, max-age=3600"})
+
+    @_app.get("/.well-known/apple-app-site-association")
+    def apple_app_site_association():
+        # Universal Links para la app nativa iOS (configura APPLE_TEAM_ID al publicar en TestFlight/App Store).
+        app_id = f"{settings.apple_team_id}.{settings.ios_bundle_id}" if settings.apple_team_id else settings.ios_bundle_id
+        payload = {
+            "applinks": {
+                "details": [{
+                    "appIDs": [app_id],
+                    "components": [{"/": "/*"}],
+                }],
+            },
+            "webcredentials": {"apps": [app_id]},
+        }
+        return JSONResponse(payload, headers={"Cache-Control": "public, max-age=3600"})
+
+    @_app.get("/apple-touch-icon.png")
+    @_app.get("/apple-touch-icon-precomposed.png")
+    def apple_touch_icon():
+        return FileResponse(STATIC / "apple-touch-icon-180.png", media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
     @_app.get("/api/config")
     def configuration(user: AuthUser = Depends(browser_auth.require_user)):

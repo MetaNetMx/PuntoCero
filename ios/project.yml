@@ -1,0 +1,35 @@
+name: PuntoCero
+options:
+  bundleIdPrefix: mx.puntocero
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+targets:
+  PuntoCero:
+    type: application
+    platform: iOS
+    sources:
+      - path: PuntoCero
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: mx.puntocero.app
+        INFOPLIST_FILE: PuntoCero/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PuntoCero/PuntoCero.entitlements
+        DEVELOPMENT_TEAM: ${APPLE_TEAM_ID}
+        ENABLE_PREVIEWS: YES
+schemes:
+  PuntoCero:
+    build:
+      targets:
+        PuntoCero: all
+    run:
+      config: Debug
+    archive:
+      config: Release

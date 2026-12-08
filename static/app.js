@@ -2208,8 +2208,35 @@ window.addEventListener("pageshow", (event) => {
   if (event.persisted) syncSession();
 });
 
+function initIosInstallBanner() {
+  const banner = byId("ios-install-banner");
+  const dismiss = byId("dismiss-ios-banner");
+  if (!banner || !dismiss) return;
+  const ua = navigator.userAgent || "";
+  const isIos = /iPhone|iPad|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const isStandalone = window.navigator.standalone === true ||
+    (typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches);
+  const isNativeWrapper = ua.includes("PuntoCeroiOS");
+  let dismissed = false;
+  try {
+    dismissed = window.localStorage.getItem("puntocero.ios_install_dismissed") === "1";
+  } catch {
+    dismissed = false;
+  }
+  banner.hidden = !(isIos && !isStandalone && !isNativeWrapper && !dismissed);
+  dismiss.addEventListener("click", () => {
+    banner.hidden = true;
+    try {
+      window.localStorage.setItem("puntocero.ios_install_dismissed", "1");
+    } catch {
+      // Sin almacenamiento persistente disponible.
+    }
+  });
+}
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/service-worker.js").catch(() => {});
 }
+initIosInstallBanner();
 renderAmount();
 checkSession(confirmationMessage());
